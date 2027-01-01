@@ -39,7 +39,7 @@
     };
   </script>
 
-  <link rel="stylesheet" href="styles.css?v=3" />
+  <link rel="stylesheet" href="styles.css?v=4" />
 </head>
 <body class="min-h-screen antialiased selection:bg-emerald-500/30 selection:text-emerald-300">
 
@@ -64,6 +64,9 @@
         <button id="resume-workout-pill" onclick="switchTab('train')" class="hidden px-3 py-1.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 text-xs font-bold flex items-center gap-1.5 pulse-emerald">
           <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
           <span id="resume-timer-text">00:00</span>
+        </button>
+        <button id="header-coach-btn" onclick="openCoachModal()" title="AI Coach &amp; Plan Builder" class="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500/20 to-cyan-500/20 border border-cyan-500/35 text-cyan-300 text-xs font-extrabold flex items-center gap-1 hover:opacity-90 transition">
+          <span>✨</span><span class="hidden sm:inline">Coach</span>
         </button>
         <button id="profile-sync-pill" onclick="openProfileSyncModal()" title="Profile, Auto-Sync &amp; Backup Vault" class="px-2.5 py-1.5 rounded-xl surface-elevated hover:border-emerald-500/40 text-xs font-extrabold flex items-center gap-1.5 transition">
           <span id="header-sync-dot" class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
@@ -144,15 +147,16 @@
 
 
   <!-- Modular Application Scripts (load order matters) -->
-  <script src="js/data.js?v=3"></script>
-  <script src="js/state.js?v=3"></script>
-  <script src="js/sync.js?v=3"></script>
-  <script src="js/guides.js?v=3"></script>
-  <script src="js/train.js?v=3"></script>
-  <script src="js/history.js?v=3"></script>
-  <script src="js/progress.js?v=3"></script>
-  <script src="js/tools.js?v=3"></script>
-  <script src="js/feedback.js?v=3"></script>
-  <script src="js/app.js?v=3"></script>
+  <script src="js/data.js?v=4"></script>
+  <script src="js/state.js?v=4"></script>
+  <script src="js/sync.js?v=4"></script>
+  <script src="js/guides.js?v=4"></script>
+  <script src="js/train.js?v=4"></script>
+  <script src="js/history.js?v=4"></script>
+  <script src="js/progress.js?v=4"></script>
+  <script src="js/tools.js?v=4"></script>
+  <script src="js/feedback.js?v=4"></script>
+  <script src="js/coach.js?v=4"></script>
+  <script src="js/app.js?v=4"></script>
 </body>
 </html>

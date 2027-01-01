@@ -74,6 +74,9 @@ function renderTrainTab(container) {
         </div>
       </div>
 
+      <!-- IronFlow AI Coach Daily Card -->
+      ${typeof renderTrainCoachCard === 'function' ? renderTrainCoachCard() : ''}
+
       <!-- Any-Day Flexible 7-Day Schedule Filter -->
       <div class="flex items-center justify-between gap-2 mb-2.5">
         <h2 class="text-base font-black">Your Routines</h2>
