@@ -20,7 +20,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
 
   <script>
     tailwind.config = {
@@ -822,6 +822,7 @@
       };
     }
 
+    let localStateFoundOnBoot = false;
     let state = loadState();
     let currentTab = 'train';
     let trainDayFilter = 'All'; // 'All' | 'Mon'..'Sun'
@@ -847,8 +848,6 @@
     let uniInterval = null;
     let uniState = { title: 'Unilateral / Hold', side: 'L', secLeft: 30, total: 30, endTime: 0, running: false };
     let wakeLockSentinel = null;
-
-    let localStateFoundOnBoot = false;
 
     function normalizeState(p) {
       const def = getDefaultState();
@@ -3838,17 +3837,22 @@
     }
 
     async function autoRecoverFromVaultOnBoot() {
-      await getAllSnapshots();
-      if (!localStateFoundOnBoot) {
-        const mirrored = await loadVaultMirror();
-        if (mirrored && (mirrored.history?.length || mirrored.customTemplates?.length || mirrored.routines?.length)) {
-          state = normalizeState(mirrored);
-          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
-          showToast('Auto-recovered your routines & logs from local Vault!', 'cyan');
+      let recovered = false;
+      try {
+        await getAllSnapshots();
+        if (!localStateFoundOnBoot) {
+          const mirrored = await loadVaultMirror();
+          if (mirrored && (mirrored.history?.length || mirrored.customTemplates?.length || mirrored.routines?.length)) {
+            state = normalizeState(mirrored);
+            try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+            recovered = true;
+            showToast('Auto-recovered your routines & logs from local Vault!', 'cyan');
+          }
+        } else {
+          saveVaultMirror(state);
         }
-      } else {
-        saveVaultMirror(state);
-      }
+      } catch (e) {}
+      return recovered;
     }
 
     /* Smart Merge: combines routines, custom templates, exercises, history, metrics & notes from 2 devices */
@@ -4484,16 +4488,49 @@
     /*************************************************************************
      * 16. INITIALIZATION
      *************************************************************************/
-    window.onload = async function () {
-      applyTheme();
-      await autoRecoverFromVaultOnBoot();
-      await requestPersistentStorage();
-      await loadAllPhotos();
-      if (state.activeWorkout) { startWorkoutClock(); requestWakeLock(); }
-      updateSyncHeaderUI();
-      renderCurrentTab();
-      await initCloudSync();
-    };
+    let appBooted = false;
+
+    async function bootIronFlow() {
+      if (appBooted) return;
+      appBooted = true;
+
+      // Render immediately so UI is instant even if IndexedDB or CDNs are slow/offline
+      try {
+        applyTheme();
+        if (state.activeWorkout) { startWorkoutClock(); requestWakeLock(); }
+        updateSyncHeaderUI();
+        renderCurrentTab();
+      } catch (err) {
+        console.error('IronFlow boot render error:', err);
+      }
+
+      // Async hydration (Vault recovery, persistent storage, progress photos, cloud sync)
+      try {
+        const recovered = await autoRecoverFromVaultOnBoot();
+        await requestPersistentStorage();
+        await loadAllPhotos();
+        applyTheme();
+        updateSyncHeaderUI();
+        if (recovered || currentTab === 'progress' || currentTab === 'tools') {
+          renderCurrentTab();
+        }
+      } catch (err) {
+        console.error('IronFlow vault/photo init error:', err);
+      }
+
+      try {
+        await initCloudSync();
+      } catch (err) {
+        console.error('IronFlow cloud init error:', err);
+      }
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', bootIronFlow);
+    } else {
+      bootIronFlow();
+    }
+    window.addEventListener('load', bootIronFlow);
   </script>
 </body>
 </html>
