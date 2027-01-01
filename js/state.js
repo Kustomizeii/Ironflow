@@ -71,7 +71,7 @@ const STORAGE_KEY = 'ironflow_state_v3';
 
 function getDefaultState() {
   return {
-    schemaVersion: 5,
+    schemaVersion: 6,
     exercises: JSON.parse(JSON.stringify(DEFAULT_EXERCISES)),
     folders: JSON.parse(JSON.stringify(DEFAULT_FOLDERS)),
     routines: JSON.parse(JSON.stringify(DEFAULT_ROUTINES)),
@@ -83,6 +83,7 @@ function getDefaultState() {
     history: [],
     activeWorkout: null,
     pinnedNotes: {},
+    bodyProfile: { heightCm: '', age: '', sex: 'male', activityLevel: 'moderate', goalWeightKg: '' },
     bodyMetrics: [],
     settings: { unit: 'kg', defaultRest: 90, step: 2.5, sound: true, showRpe: false, keepAwake: true, theme: 'dark' },
     meta: {
@@ -110,6 +111,7 @@ let historySelectedDate = null;
 let progressChartExerciseId = 'chest_press_machine';
 let progressChartMetric = '1rm';
 let bodyChartMetric = 'weight';
+let bodyMeasureGroup = 'All';
 let openPlateHelperIdx = null;
 let chartInstances = {};
 
@@ -131,10 +133,11 @@ function normalizeState(p) {
   return {
     ...def,
     ...p,
-    schemaVersion: 5,
+    schemaVersion: 6,
     routines: Array.isArray(p.routines) ? p.routines : def.routines,
     customTemplates: Array.isArray(p.customTemplates) ? p.customTemplates : [],
     history: Array.isArray(p.history) ? p.history : [],
+    bodyProfile: { ...def.bodyProfile, ...(p.bodyProfile || {}) },
     bodyMetrics: Array.isArray(p.bodyMetrics) ? p.bodyMetrics : [],
     pinnedNotes: (p.pinnedNotes && typeof p.pinnedNotes === 'object') ? p.pinnedNotes : {},
     sorenessOverrides: (p.sorenessOverrides && typeof p.sorenessOverrides === 'object') ? p.sorenessOverrides : {},
@@ -349,7 +352,7 @@ function getSmartProgression(exerciseId, minReps, maxReps) {
 }
 
 function computeStrengthScores() {
-  const latestBW = state.bodyMetrics.length ? state.bodyMetrics[state.bodyMetrics.length - 1].weight : 80;
+  const latestBW = getLatestMetricValue('weight') || 80;
   const bw = Math.max(45, Number(latestBW) || 80);
   const baselines = {
     Chest: 0.95, Back: 0.95, Shoulders: 0.65, Biceps: 0.35, Triceps: 0.45,
@@ -462,6 +465,227 @@ function toKg(inputVal) {
   return state.settings.unit === 'lbs' ? +(num / 2.20462).toFixed(2) : num;
 }
 function unitLabel() { return state.settings.unit === 'lbs' ? 'lbs' : 'kg'; }
+function lenUnitLabel() { return state.settings.unit === 'lbs' ? 'in' : 'cm'; }
+function displayLen(cmVal) {
+  if (cmVal === '' || cmVal === null || cmVal === undefined || isNaN(cmVal)) return '';
+  const num = parseFloat(cmVal);
+  return state.settings.unit === 'lbs' ? +(num / 2.54).toFixed(1) : +num.toFixed(1);
+}
+function toCm(inputVal) {
+  const num = parseFloat(inputVal);
+  if (isNaN(num)) return '';
+  return state.settings.unit === 'lbs' ? +(num * 2.54).toFixed(1) : +num.toFixed(1);
+}
+function formatHeightDisplay(cmVal) {
+  const cm = parseFloat(cmVal);
+  if (!cm || isNaN(cm)) return 'Not set';
+  if (state.settings.unit === 'lbs') {
+    const totalIn = Math.round(cm / 2.54);
+    return `${Math.floor(totalIn / 12)}'${totalIn % 12}" (${Math.round(cm)} cm)`;
+  }
+  return `${Math.round(cm)} cm`;
+}
+
+const BODY_METRIC_DEFS = [
+  { key: 'weight', label: 'Weight', group: 'Core', type: 'weight' },
+  { key: 'bodyFat', label: 'Body Fat', group: 'Core', type: 'pct' },
+  { key: 'waist', label: 'Waist', group: 'Core', type: 'len' },
+  { key: 'hips', label: 'Hips', group: 'Core', type: 'len' },
+  { key: 'neck', label: 'Neck', group: 'Upper', type: 'len' },
+  { key: 'shoulders', label: 'Shoulders', group: 'Upper', type: 'len' },
+  { key: 'chest', label: 'Chest', group: 'Upper', type: 'len' },
+  { key: 'leftArm', label: 'L Arm', group: 'Upper', type: 'len' },
+  { key: 'rightArm', label: 'R Arm', group: 'Upper', type: 'len' },
+  { key: 'leftForearm', label: 'L Forearm', group: 'Upper', type: 'len' },
+  { key: 'rightForearm', label: 'R Forearm', group: 'Upper', type: 'len' },
+  { key: 'leftThigh', label: 'L Thigh', group: 'Lower', type: 'len', legacyKey: 'thighs' },
+  { key: 'rightThigh', label: 'R Thigh', group: 'Lower', type: 'len', legacyKey: 'thighs' },
+  { key: 'leftCalf', label: 'L Calf', group: 'Lower', type: 'len' },
+  { key: 'rightCalf', label: 'R Calf', group: 'Lower', type: 'len' }
+];
+
+function getMetricRawFromEntry(entry, key) {
+  if (!entry) return '';
+  if (entry[key] !== '' && entry[key] !== null && entry[key] !== undefined && !isNaN(Number(entry[key]))) {
+    return Number(entry[key]);
+  }
+  const def = BODY_METRIC_DEFS.find(d => d.key === key);
+  if (def && def.legacyKey && entry[def.legacyKey] !== '' && entry[def.legacyKey] !== null && entry[def.legacyKey] !== undefined && !isNaN(Number(entry[def.legacyKey]))) {
+    return Number(entry[def.legacyKey]);
+  }
+  return '';
+}
+
+function getLatestMetricValue(key) {
+  for (let i = state.bodyMetrics.length - 1; i >= 0; i--) {
+    const v = getMetricRawFromEntry(state.bodyMetrics[i], key);
+    if (v !== '' && v > 0) return v;
+  }
+  return null;
+}
+
+function getMetricDelta(key) {
+  const vals = [];
+  for (let i = state.bodyMetrics.length - 1; i >= 0; i--) {
+    const v = getMetricRawFromEntry(state.bodyMetrics[i], key);
+    if (v !== '' && v > 0) {
+      vals.push(v);
+      if (vals.length === 2) break;
+    }
+  }
+  if (vals.length < 2) return null;
+  return +(vals[0] - vals[1]).toFixed(2);
+}
+
+function getFirstMetricValue(key) {
+  for (let i = 0; i < state.bodyMetrics.length; i++) {
+    const v = getMetricRawFromEntry(state.bodyMetrics[i], key);
+    if (v !== '' && v > 0) return v;
+  }
+  return null;
+}
+
+function computeSmartBodyAnalytics() {
+  const bp = state.bodyProfile || {};
+  const weightKg = getLatestMetricValue('weight');
+  const firstWeightKg = getFirstMetricValue('weight');
+  const heightCm = Number(bp.heightCm) > 0 ? Number(bp.heightCm) : null;
+  const age = Number(bp.age) > 0 ? Number(bp.age) : null;
+  const sex = bp.sex === 'female' ? 'female' : 'male';
+  const activity = bp.activityLevel || 'moderate';
+  const goalWeightKg = Number(bp.goalWeightKg) > 0 ? Number(bp.goalWeightKg) : null;
+
+  const loggedBf = getLatestMetricValue('bodyFat');
+  const neckCm = getLatestMetricValue('neck');
+  const waistCm = getLatestMetricValue('waist');
+  const hipsCm = getLatestMetricValue('hips');
+
+  // BMI & healthy weight range
+  let bmi = null, bmiCat = null, bmiColor = 'text-muted', healthyRange = null;
+  if (weightKg && heightCm) {
+    const hm = heightCm / 100;
+    bmi = +(weightKg / (hm * hm)).toFixed(1);
+    if (bmi < 18.5) { bmiCat = 'Underweight'; bmiColor = 'text-cyan-400'; }
+    else if (bmi < 25) { bmiCat = 'Normal'; bmiColor = 'text-emerald-400'; }
+    else if (bmi < 30) { bmiCat = 'Overweight'; bmiColor = 'text-amber-400'; }
+    else { bmiCat = 'Obese'; bmiColor = 'text-rose-400'; }
+    healthyRange = { minKg: +(18.5 * hm * hm).toFixed(1), maxKg: +(24.9 * hm * hm).toFixed(1) };
+  }
+
+  // US Navy Body Fat % estimate when BF% not directly logged
+  let estNavyBf = null;
+  if (heightCm && neckCm && waistCm) {
+    if (sex === 'male' && waistCm > neckCm) {
+      const val = 495 / (1.0324 - 0.19077 * Math.log10(waistCm - neckCm) + 0.15456 * Math.log10(heightCm)) - 450;
+      if (isFinite(val) && val >= 3 && val <= 65) estNavyBf = +val.toFixed(1);
+    } else if (sex === 'female' && hipsCm && (waistCm + hipsCm) > neckCm) {
+      const val = 495 / (1.29579 - 0.35004 * Math.log10(waistCm + hipsCm - neckCm) + 0.22100 * Math.log10(heightCm)) - 450;
+      if (isFinite(val) && val >= 6 && val <= 68) estNavyBf = +val.toFixed(1);
+    }
+  }
+
+  const effectiveBf = loggedBf || estNavyBf;
+  const bfSource = loggedBf ? 'Logged' : (estNavyBf ? 'US Navy Est.' : null);
+
+  // Lean Body Mass, Fat Mass & Normalized FFMI
+  let lbmKg = null, fatMassKg = null, ffmi = null, ffmiTier = null;
+  if (weightKg && effectiveBf) {
+    lbmKg = +(weightKg * (1 - effectiveBf / 100)).toFixed(1);
+    fatMassKg = +(weightKg - lbmKg).toFixed(1);
+    if (heightCm) {
+      const hm = heightCm / 100;
+      ffmi = +((lbmKg / (hm * hm)) + 6.1 * (1.8 - hm)).toFixed(1);
+      if (sex === 'male') {
+        ffmiTier = ffmi >= 24 ? 'Elite' : ffmi >= 22 ? 'Very Muscular' : ffmi >= 20 ? 'Muscular' : ffmi >= 18 ? 'Average' : 'Building';
+      } else {
+        ffmiTier = ffmi >= 20 ? 'Elite' : ffmi >= 18 ? 'Very Muscular' : ffmi >= 16.5 ? 'Muscular' : ffmi >= 15 ? 'Average' : 'Building';
+      }
+    }
+  }
+
+  // RMR (Katch-McArdle if LBM known, else Mifflin-St Jeor)
+  let rmr = null, rmrFormula = null;
+  if (lbmKg) {
+    rmr = Math.round(370 + 21.6 * lbmKg);
+    rmrFormula = 'Katch-McArdle';
+  } else if (weightKg && heightCm && age) {
+    rmr = Math.round(10 * weightKg + 6.25 * heightCm - 5 * age + (sex === 'male' ? 5 : -161));
+    rmrFormula = 'Mifflin-St Jeor';
+  }
+
+  // TDEE & Calorie targets
+  const actMults = { sedentary: 1.2, light: 1.375, moderate: 1.55, active: 1.725, very_active: 1.9 };
+  const tdee = rmr ? Math.round(rmr * (actMults[activity] || 1.55)) : null;
+  const cutKcal = tdee ? Math.max(rmr ? Math.round(rmr * 0.9) : 1200, tdee - 500) : null;
+  const bulkKcal = tdee ? tdee + 250 : null;
+
+  // Daily Protein Target (g/day)
+  let proteinMin = null, proteinMax = null;
+  if (lbmKg) {
+    proteinMin = Math.round(lbmKg * 1.8);
+    proteinMax = Math.round(lbmKg * 2.2);
+  } else if (weightKg) {
+    // Use goal weight or height-based reference weight if BMI > 30 so target stays practical
+    const refKg = goalWeightKg || (bmi && bmi > 30 && heightCm ? (25 * Math.pow(heightCm / 100, 2)) : weightKg);
+    proteinMin = Math.round(refKg * 1.6);
+    proteinMax = Math.round(refKg * 2.0);
+  }
+
+  // Waist-to-Height Ratio (WHtR)
+  let whtr = null, whtrCat = null, whtrColor = 'text-muted';
+  if (waistCm && heightCm) {
+    whtr = +(waistCm / heightCm).toFixed(2);
+    if (whtr < 0.43) { whtrCat = 'Lean'; whtrColor = 'text-cyan-400'; }
+    else if (whtr < 0.50) { whtrCat = 'Healthy'; whtrColor = 'text-emerald-400'; }
+    else if (whtr < 0.60) { whtrCat = 'Elevated'; whtrColor = 'text-amber-400'; }
+    else { whtrCat = 'High Risk'; whtrColor = 'text-rose-400'; }
+  }
+
+  // Left / Right Muscle Symmetry
+  const pairs = [
+    ['Arms', 'leftArm', 'rightArm'],
+    ['Forearms', 'leftForearm', 'rightForearm'],
+    ['Thighs', 'leftThigh', 'rightThigh'],
+    ['Calves', 'leftCalf', 'rightCalf']
+  ];
+  const symmetry = [];
+  pairs.forEach(([label, lk, rk]) => {
+    const l = getLatestMetricValue(lk), r = getLatestMetricValue(rk);
+    if (l && r) {
+      const diffCm = +(r - l).toFixed(1);
+      const absCm = Math.abs(diffCm);
+      symmetry.push({
+        label,
+        leftCm: l,
+        rightCm: r,
+        diffCm,
+        balanced: absCm <= 0.8,
+        dominant: absCm <= 0.2 ? 'Even' : (diffCm > 0 ? 'Right +' : 'Left +')
+      });
+    }
+  });
+
+  // Goal Weight progress
+  let goalProgress = null;
+  if (weightKg && goalWeightKg) {
+    const remainingKg = +(goalWeightKg - weightKg).toFixed(1);
+    let pct = 0;
+    if (firstWeightKg && firstWeightKg !== goalWeightKg) {
+      pct = Math.max(0, Math.min(100, Math.round(((firstWeightKg - weightKg) / (firstWeightKg - goalWeightKg)) * 100)));
+    }
+    goalProgress = { goalWeightKg, remainingKg, pct, totalChangeKg: firstWeightKg ? +(weightKg - firstWeightKg).toFixed(1) : 0 };
+  }
+
+  return {
+    weightKg, heightCm, age, sex, activity, goalWeightKg,
+    bmi, bmiCat, bmiColor, healthyRange,
+    effectiveBf, bfSource, lbmKg, fatMassKg, ffmi, ffmiTier,
+    rmr, rmrFormula, tdee, cutKcal, bulkKcal,
+    proteinMin, proteinMax,
+    whtr, whtrCat, whtrColor,
+    symmetry, goalProgress
+  };
+}
 function calcEpley1RM(w, r) { return (!w || !r) ? 0 : (r === 1 ? w : +(w * (1 + r / 30)).toFixed(1)); }
 function formatMMSS(sec) { return `${Math.floor(sec / 60).toString().padStart(2, '0')}:${Math.floor(sec % 60).toString().padStart(2, '0')}`; }
 function formatDateShort(iso) { return new Date(iso).toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' }); }

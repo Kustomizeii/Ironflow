@@ -204,6 +204,10 @@ function smartMergeStates(localRaw, cloudRaw) {
     routines: mergedRoutines,
     customTemplates: mergedTemplates,
     history: mergedHistory,
+    bodyProfile: {
+      ...(older.bodyProfile || {}),
+      ...Object.fromEntries(Object.entries(newer.bodyProfile || {}).filter(([, v]) => v !== '' && v !== null && v !== undefined))
+    },
     bodyMetrics: mergedMetrics,
     pinnedNotes: { ...(older.pinnedNotes || {}), ...(newer.pinnedNotes || {}) },
     sorenessOverrides: { ...(older.sorenessOverrides || {}), ...(newer.sorenessOverrides || {}) },
