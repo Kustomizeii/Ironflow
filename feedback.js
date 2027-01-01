@@ -3,7 +3,7 @@
  *************************************************************************/
 const FEEDBACK_EMAIL = 'kustomize93@gmail.com';
 // Paste your deployed Google Apps Script Web App URL (ends with /exec) below:
-const FEEDBACK_ENDPOINT = '';
+const FEEDBACK_ENDPOINT = 'https://script.google.com/macros/s/AKfycbz7pKATq0nLZkgjhby39s6ZICuwwryWWWAc_fg4mBPyhW28tI9vqWpBb33PZkT_DOWb/exec';
 
 const FEEDBACK_CATEGORIES = ['Bug Report', 'Feature Idea', 'Exercise Request', 'General'];
 let feedbackCategory = 'Bug Report';
