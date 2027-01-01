@@ -43,6 +43,7 @@
       --bg-main: #0B0F17;
       --bg-card: #131B2B;
       --bg-elevated: #1B253A;
+      --bg-chrome: rgba(11, 15, 23, 0.94);
       --border-subtle: rgba(255, 255, 255, 0.08);
       --text-primary: #F8FAFC;
       --text-secondary: #94A3B8;
@@ -54,11 +55,17 @@
       --bg-main: #F1F5F9;
       --bg-card: #FFFFFF;
       --bg-elevated: #E2E8F0;
+      --bg-chrome: rgba(255, 255, 255, 0.94);
       --border-subtle: rgba(15, 23, 42, 0.1);
       --text-primary: #0F172A;
       --text-secondary: #475569;
       --muscle-base: #CBD5E1;
       --muscle-stroke: #94A3B8;
+    }
+
+    .surface-chrome {
+      background-color: var(--bg-chrome);
+      border-color: var(--border-subtle);
     }
 
     body {
@@ -120,7 +127,7 @@
   <div id="app-shell" class="mx-auto max-w-5xl min-h-screen flex flex-col relative">
 
     <!-- Top Header -->
-    <header id="main-header" class="sticky top-0 z-30 backdrop-blur-xl bg-[#0B0F17]/90 light:bg-white/90 border-b border-white/10 px-4 py-3 flex items-center justify-between">
+    <header id="main-header" class="sticky top-0 z-30 backdrop-blur-xl surface-chrome border-b px-4 py-3 flex items-center justify-between">
       <div class="flex items-center gap-2.5">
         <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-cyan-500 flex items-center justify-center shadow-lg shadow-emerald-500/20">
           <svg class="w-5 h-5 text-slate-950" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
@@ -1142,14 +1149,18 @@
       const html = document.documentElement;
       const sun = document.getElementById('theme-icon-sun');
       const moon = document.getElementById('theme-icon-moon');
+      const metaTheme = document.querySelector('meta[name="theme-color"]');
       if (state.settings.theme === 'light') {
         html.classList.remove('dark'); html.classList.add('light');
         if (sun) sun.classList.remove('hidden'); if (moon) moon.classList.add('hidden');
+        if (metaTheme) metaTheme.setAttribute('content', '#F1F5F9');
       } else {
         html.classList.add('dark'); html.classList.remove('light');
         if (sun) sun.classList.add('hidden'); if (moon) moon.classList.remove('hidden');
+        if (metaTheme) metaTheme.setAttribute('content', '#0B0F17');
       }
     }
+  
     function toggleThemeQuick() {
       state.settings.theme = state.settings.theme === 'dark' ? 'light' : 'dark';
       saveState(); applyTheme(); renderCurrentTab();
@@ -1765,7 +1776,7 @@
 
       container.innerHTML = `
         <div class="animate-fade-in">
-          <div class="sticky top-0 z-30 -mx-4 px-4 py-3 mb-4 backdrop-blur-xl bg-[#0B0F17]/95 border-b border-white/10">
+          <div class="sticky top-0 z-30 -mx-4 px-4 py-3 mb-4 backdrop-blur-xl surface-chrome border-b">
             <div class="flex items-center justify-between mb-2">
               <div class="truncate pr-2">
                 <div class="text-[10px] font-extrabold uppercase tracking-wider text-emerald-400">Active Session · Week ${state.periodization.currentWeek}</div>
