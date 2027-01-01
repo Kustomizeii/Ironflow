@@ -2,7 +2,7 @@
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
   <title>IronFlow — Gym Workout Tracker &amp; Exercise Guide</title>
 
@@ -63,11 +63,6 @@
       --muscle-stroke: #94A3B8;
     }
 
-    .surface-chrome {
-      background-color: var(--bg-chrome);
-      border-color: var(--border-subtle);
-    }
-
     body {
       background-color: var(--bg-main);
       color: var(--text-primary);
@@ -84,6 +79,11 @@
     .surface-elevated {
       background-color: var(--bg-elevated);
       border: 1px solid var(--border-subtle);
+    }
+
+    .surface-chrome {
+      background-color: var(--bg-chrome);
+      border-color: var(--border-subtle);
     }
 
     .text-muted { color: var(--text-secondary); }
@@ -181,7 +181,7 @@
     </div>
 
     <!-- Fixed 5-Tab Bottom Navigation Bar -->
-    <nav id="bottom-nav" class="backdrop-blur-xl bg-[#0B0F17]/95 border-t border-white/10">
+    <nav id="bottom-nav" class="backdrop-blur-xl surface-chrome border-t">
       <div class="max-w-5xl mx-auto grid grid-cols-5 h-[68px]">
         <button onclick="switchTab('train')" data-tab="train" class="nav-btn flex flex-col items-center justify-center gap-1 text-emerald-400 transition">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6.5 6.5h11m-11 11h11M4 10v4m16-4v4M7 8v8m10-8v8"/></svg>
@@ -788,9 +788,11 @@
 
     function getDefaultState() {
       return {
+        schemaVersion: 4,
         exercises: JSON.parse(JSON.stringify(DEFAULT_EXERCISES)),
         folders: JSON.parse(JSON.stringify(DEFAULT_FOLDERS)),
         routines: JSON.parse(JSON.stringify(DEFAULT_ROUTINES)),
+        customTemplates: [],
         equipmentProfiles: JSON.parse(JSON.stringify(DEFAULT_EQUIPMENT_PROFILES)),
         activeProfileId: 'commercial_gym',
         periodization: { enabled: true, currentWeek: 2, rule: 'double' },
@@ -799,7 +801,7 @@
         activeWorkout: null,
         pinnedNotes: {},
         bodyMetrics: [],
-        settings: { unit: 'kg', defaultRest: 90, step: 2.5, sound: true, showRpe: false, theme: 'dark' },
+        settings: { unit: 'kg', defaultRest: 90, step: 2.5, sound: true, showRpe: false, keepAwake: true, theme: 'dark' },
         dismissedDemoBanner: false
       };
     }
@@ -819,14 +821,16 @@
     let openPlateHelperIdx = null;
     let chartInstances = {};
 
-    // Timers
+    // Timers (timestamp-driven so lock screen / background tabs never drift) & Wake Lock
     let workoutElapsedInterval = null;
     let restTimerInterval = null;
+    let restEndTime = 0;
     let restSecondsLeft = 0;
     let restSecondsTotal = 90;
     let restPaused = false;
     let uniInterval = null;
-    let uniState = { side: 'L', secLeft: 30, total: 30, running: false };
+    let uniState = { title: 'Unilateral / Hold', side: 'L', secLeft: 30, total: 30, endTime: 0, running: false };
+    let wakeLockSentinel = null;
 
     function loadState() {
       try {
@@ -838,6 +842,8 @@
         return {
           ...getDefaultState(),
           ...p,
+          schemaVersion: 4,
+          customTemplates: Array.isArray(p.customTemplates) ? p.customTemplates : [],
           exercises: [...JSON.parse(JSON.stringify(DEFAULT_EXERCISES)), ...customExercises],
           periodization: { ...getDefaultState().periodization, ...(p.periodization || {}) },
           settings: { ...getDefaultState().settings, ...(p.settings || {}) }
@@ -933,6 +939,10 @@
       return { hex: '#F43F5E', text: 'text-rose-400', bg: 'bg-rose-500/15 border-rose-500/30', label: 'Fatigued' };
     }
 
+    function isBodyweightOrTimed(ex) {
+      return !!(ex && (ex.isTimed || ex.equipment === 'Bodyweight' || ex.equipment === 'Cardio/Bodyweight'));
+    }
+
     function getSmartProgression(exerciseId, minReps, maxReps) {
       const ex = getExerciseById(exerciseId);
       const logs = [];
@@ -947,7 +957,49 @@
 
       const lastWorking = logs[0].sets.filter(s => s.done && s.type !== 'W');
       const lastW = Number(lastWorking[0]?.weight) || 0;
-      if (!lastW) return null;
+      const rule = state.periodization.rule || 'double';
+
+      // Bodyweight & Timed progression when logged without added external weight
+      if (!lastW) {
+        if (!isBodyweightOrTimed(ex)) return null;
+        const repVals = lastWorking.map(s => Number(s.reps) || 0).filter(r => r > 0);
+        if (!repVals.length) return null;
+        const minLogged = Math.min(...repVals);
+        const avgLogged = Math.round(repVals.reduce((a, b) => a + b, 0) / repVals.length);
+
+        if (state.periodization.enabled && state.periodization.currentWeek === 4) {
+          const deloadReps = Math.max(5, Math.round(avgLogged * 0.8));
+          const unitTxt = ex.isTimed ? 'sec' : 'reps';
+          return {
+            badge: `Deload Week (${deloadReps} ${unitTxt})`,
+            suggestedKg: 0, suggestedReps: deloadReps,
+            color: 'bg-violet-500/15 border-violet-500/35 text-violet-300',
+            reason: `Week 4 Deload active: scale ${unitTxt} to ~80% for recovery.`
+          };
+        }
+
+        const threshold = rule === 'linear' ? minReps : maxReps;
+        if (minLogged >= threshold) {
+          if (ex.isTimed) {
+            const nextSec = minLogged + 5;
+            return {
+              badge: `+5s Hold / Interval (${nextSec}s)`,
+              suggestedKg: 0, suggestedReps: nextSec,
+              color: 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300',
+              reason: `Completed all sets at ≥${threshold}s last session! Push to ${nextSec}s.`
+            };
+          }
+          const bump = ex.id === 'pull_up' ? 1 : 2;
+          const nextReps = minLogged + bump;
+          return {
+            badge: `+${bump} Reps Progression (${nextReps} reps)`,
+            suggestedKg: 0, suggestedReps: nextReps,
+            color: 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300',
+            reason: `Completed all sets at ≥${threshold} reps last session! Aim for ${nextReps} reps.`
+          };
+        }
+        return null;
+      }
 
       if (state.periodization.enabled && state.periodization.currentWeek === 4) {
         const deloadW = roundToProfile(lastW * 0.70, ex.equipment);
@@ -961,7 +1013,6 @@
 
       const prof = getActiveProfile();
       const inc = ex.equipment === 'Dumbbell' ? (prof.dumbbellStep || 2) : (prof.machinePinStep || 2.5);
-      const rule = state.periodization.rule || 'double';
 
       if (rule === 'linear') {
         if (lastWorking.every(s => Number(s.reps) >= minReps)) {
@@ -1039,7 +1090,7 @@
       superset: { title: 'Paired Superset Auto-Advance', desc: 'Links two exercises so completing a set automatically jumps focus to the paired exercise.', tip: 'The rest timer starts after you finish both exercises in the pair.' },
       rest_timer: { title: 'Automatic Rest Timer', desc: 'Starts counting down automatically when you check off a set, with an audio beep and vibration.', tip: 'Use -15s / +15s to adjust on the fly or Skip if ready early.' },
       strength_score: { title: 'Strength Score Gauge', desc: 'A normalized 0–100+ score comparing your best Estimated 1RMs against your body weight.', tip: 'Log your body weight in Progress → Body Measurements for accuracy.' },
-      reset_week: { title: 'Reset Week vs. Full App Reset', desc: 'Reset Week keeps all your routines, templates, and settings while clearing workout logs and resetting muscle recovery to 100%. Full App Reset wipes everything including routines so you start completely fresh.', tip: 'Use Reset Week at the start of a new training block, or Full App Reset to rebuild from scratch.' }
+      reset_week: { title: 'Reset Current Week vs. Full App Reset', desc: 'Reset Current Week removes only workouts logged since Monday of the current week and resets muscle recovery to 100%, keeping all prior weeks, PRs, routines, templates, and settings intact. Full App Reset wipes everything so you start completely fresh.', tip: 'Use Reset Current Week to redo this week cleanly, or Full App Reset to start over from scratch.' }
     };
 
     function infoBtn(key) {
@@ -1067,7 +1118,8 @@
         </div>
       `);
     }
-function escHtml(str) {
+
+    function escHtml(str) {
       return String(str ?? '')
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
@@ -1094,6 +1146,23 @@ function escHtml(str) {
       const dayOffset = (now.getDay() + 6) % 7; // Mon = 0, Sun = 6
       return new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOffset, 0, 0, 0, 0);
     }
+
+    async function requestWakeLock() {
+      if (!state.settings.keepAwake || !('wakeLock' in navigator)) return;
+      try {
+        if (wakeLockSentinel && !wakeLockSentinel.released) return;
+        wakeLockSentinel = await navigator.wakeLock.request('screen');
+        wakeLockSentinel.addEventListener('release', () => { wakeLockSentinel = null; });
+      } catch (e) {}
+    }
+
+    async function releaseWakeLock() {
+      if (wakeLockSentinel) {
+        try { await wakeLockSentinel.release(); } catch (e) {}
+        wakeLockSentinel = null;
+      }
+    }
+
     function displayWeight(kgVal) {
       if (kgVal === '' || kgVal === null || kgVal === undefined || isNaN(kgVal)) return '';
       const num = parseFloat(kgVal);
@@ -1186,7 +1255,6 @@ function escHtml(str) {
         if (metaTheme) metaTheme.setAttribute('content', '#0B0F17');
       }
     }
-  
     function toggleThemeQuick() {
       state.settings.theme = state.settings.theme === 'dark' ? 'light' : 'dark';
       saveState(); applyTheme(); renderCurrentTab();
@@ -1201,7 +1269,7 @@ function escHtml(str) {
     }
 
     function getExercisePRs(exerciseId) {
-      let bestWeight = 0, best1RM = 0, bestSetVol = 0;
+      let bestWeight = 0, best1RM = 0, bestSetVol = 0, bestReps = 0;
       state.history.forEach(sess => {
         const ex = sess.exercises.find(e => e.exerciseId === exerciseId);
         if (!ex) return;
@@ -1209,12 +1277,13 @@ function escHtml(str) {
           if (!s.done || s.type === 'W') return;
           const w = Number(s.weight) || 0, r = Number(s.reps) || 0;
           if (w > bestWeight) bestWeight = w;
+          if (r > bestReps) bestReps = r;
           const e1 = calcEpley1RM(w, r);
           if (e1 > best1RM) best1RM = e1;
           if (w * r > bestSetVol) bestSetVol = w * r;
         });
       });
-      return { bestWeight, best1RM, bestSetVol };
+      return { bestWeight, best1RM, bestSetVol, bestReps };
     }
 
     /*************************************************************************
@@ -1401,7 +1470,7 @@ function escHtml(str) {
           <div class="flex items-center justify-between gap-2 mb-2.5">
             <h2 class="text-base font-black">Your Routines</h2>
             <div class="flex items-center gap-1.5">
-              <button onclick="openTemplatesModal()" class="px-3 py-1.5 rounded-xl bg-cyan-500/15 text-cyan-400 border border-cyan-500/35 font-extrabold text-xs">Browse Templates (10)</button>
+              <button onclick="openTemplatesModal()" class="px-3 py-1.5 rounded-xl bg-cyan-500/15 text-cyan-400 border border-cyan-500/35 font-extrabold text-xs">Browse Templates (${CURATED_TEMPLATES.length + (state.customTemplates?.length || 0)})</button>
               <button onclick="openRoutineEditor(null)" class="px-3 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-xs">+ New</button>
             </div>
           </div>
@@ -1431,10 +1500,10 @@ function escHtml(str) {
                           <span class="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400">${dayText}</span>
                           <span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${rSt.bg} ${rSt.text}">${avgRec}% Ready</span>
                         </div>
-                        <h3 class="text-base font-extrabold leading-tight">${r.name}</h3>
+                        <h3 class="text-base font-extrabold leading-tight">${escHtml(r.name)}</h3>
                         <p class="text-[11px] text-muted mt-0.5">${r.exercises.length} exercises · ~${r.estMinutes || 45}m</p>
                       </div>
-                      <button onclick="openRoutineEditor('${r.id}')" class="p-1.5 rounded-lg surface-elevated text-muted hover:text-white" title="Edit Routine">
+                      <button onclick="openRoutineEditor('${escJs(r.id)}')" class="p-1.5 rounded-lg surface-elevated text-muted hover:text-emerald-400" title="Edit Routine">
                         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
                       </button>
                     </div>
@@ -1442,7 +1511,7 @@ function escHtml(str) {
                       ${r.exercises.map(item => {
                         const ex = getExerciseById(item.exerciseId);
                         return `<div class="flex items-center justify-between text-xs py-0.5 border-b border-white/5 last:border-0">
-                          <span class="font-medium truncate pr-2">${ex.name}${item.superset ? ` <span class="text-[9px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 font-extrabold">SS-${item.superset}</span>` : ''}</span>
+                          <span class="font-medium truncate pr-2">${escHtml(ex.name)}${item.superset ? ` <span class="text-[9px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 font-extrabold">SS-${escHtml(item.superset)}</span>` : ''}</span>
                           <span class="text-muted shrink-0 tabular-nums">${item.sets}×${item.minReps}-${item.maxReps}</span>
                         </div>`;
                       }).join('')}
@@ -1469,15 +1538,18 @@ function escHtml(str) {
     }
 
     function openTemplatesModal() {
-      const cats = ['All', 'Splits', 'Full Body', 'Legs', 'Calisthenics', 'Dumbbells', 'Core', 'Cardio'];
-      const list = CURATED_TEMPLATES.filter(t => templateCategoryFilter === 'All' || t.category === templateCategoryFilter);
+      const customList = (state.customTemplates || []).map(t => ({ ...t, isCustom: true }));
+      const allTemplates = [...customList, ...CURATED_TEMPLATES];
+      const cats = ['All', ...(customList.length ? ['Custom'] : []), 'Splits', 'Full Body', 'Legs', 'Calisthenics', 'Dumbbells', 'Core', 'Cardio'];
+      if (!cats.includes(templateCategoryFilter)) templateCategoryFilter = 'All';
+      const list = allTemplates.filter(t => templateCategoryFilter === 'All' || t.category === templateCategoryFilter);
 
       openModal(`
         <div class="p-5 overflow-y-auto">
           <div class="flex items-center justify-between mb-3">
             <div>
-              <h3 class="text-lg font-black">Curated Routine Templates (10)</h3>
-              <p class="text-xs text-muted">1-tap add to your routines — assign any days afterward</p>
+              <h3 class="text-lg font-black">Routine Templates (${allTemplates.length})</h3>
+              <p class="text-xs text-muted">1-tap add to your routines — save your own from the Routine Editor</p>
             </div>
             <button onclick="closeModal()" class="p-1.5 rounded-lg surface-elevated text-muted">✕</button>
           </div>
@@ -1488,17 +1560,20 @@ function escHtml(str) {
             ${list.map(t => `
               <div class="surface-elevated rounded-2xl p-3.5">
                 <div class="flex items-start justify-between gap-2 mb-1.5">
-                  <div>
+                  <div class="min-w-0">
                     <div class="flex items-center gap-1.5">
-                      <span class="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300">${t.category}</span>
-                      <span class="text-[10px] font-bold text-muted">~${t.estMinutes}m · ${t.exercises.length} exercises</span>
+                      <span class="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${t.isCustom ? 'bg-emerald-500/20 text-emerald-300' : 'bg-cyan-500/20 text-cyan-300'}">${escHtml(t.category)}</span>
+                      <span class="text-[10px] font-bold text-muted">~${t.estMinutes || 45}m · ${t.exercises.length} exercises</span>
                     </div>
-                    <h4 class="font-extrabold text-sm mt-1">${t.name}${t.category === 'Cardio' ? infoBtn('hiit') : ''}</h4>
-                    <p class="text-[11px] text-muted">${t.desc}</p>
+                    <h4 class="font-extrabold text-sm mt-1 truncate">${escHtml(t.name)}${t.category === 'Cardio' ? infoBtn('hiit') : ''}</h4>
+                    <p class="text-[11px] text-muted">${escHtml(t.desc || 'Custom saved template')}</p>
                   </div>
-                  <button onclick="addTemplateToRoutines('${t.id}')" class="px-3 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-xs shrink-0">+ Add</button>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    ${t.isCustom ? `<button onclick="deleteCustomTemplate('${escJs(t.id)}')" title="Delete Custom Template" class="px-2 py-1.5 rounded-xl bg-rose-500/15 text-rose-400 font-bold text-xs">✕</button>` : ''}
+                    <button onclick="addTemplateToRoutines('${escJs(t.id)}')" class="px-3 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-xs">+ Add</button>
+                  </div>
                 </div>
-                <div class="text-[11px] text-muted truncate">${t.exercises.map(e => getExerciseById(e.exerciseId).name).join(' · ')}</div>
+                <div class="text-[11px] text-muted truncate">${t.exercises.map(e => escHtml(getExerciseById(e.exerciseId).name)).join(' · ')}</div>
               </div>
             `).join('')}
           </div>
@@ -1506,15 +1581,23 @@ function escHtml(str) {
       `);
     }
 
+    function deleteCustomTemplate(tplId) {
+      state.customTemplates = (state.customTemplates || []).filter(t => t.id !== tplId);
+      saveState();
+      openTemplatesModal();
+      showToast('Custom template deleted', 'red');
+    }
+
     function addTemplateToRoutines(tplId) {
-      const tpl = CURATED_TEMPLATES.find(t => t.id === tplId);
+      const allTemplates = [...(state.customTemplates || []), ...CURATED_TEMPLATES];
+      const tpl = allTemplates.find(t => t.id === tplId);
       if (!tpl) return;
       state.routines.push({
         id: 'r_' + Date.now(),
         folderId: 'templates_added',
         name: tpl.name,
         days: [],
-        estMinutes: tpl.estMinutes,
+        estMinutes: tpl.estMinutes || 45,
         exercises: JSON.parse(JSON.stringify(tpl.exercises))
       });
       saveState();
@@ -1591,7 +1674,7 @@ function escHtml(str) {
         startedAt: Date.now(), focusExIdx: 0, focusSetIdx: 0, exercises
       };
       openPlateHelperIdx = null;
-      saveState(); startWorkoutClock(); renderCurrentTab();
+      saveState(); startWorkoutClock(); requestWakeLock(); renderCurrentTab();
       showToast(`Started ${routine.name}`);
     }
 
@@ -1600,7 +1683,7 @@ function escHtml(str) {
         id: 'w_' + Date.now(), routineId: 'custom', routineName: 'Freestyle Workout',
         startedAt: Date.now(), focusExIdx: 0, focusSetIdx: 0, exercises: []
       };
-      saveState(); startWorkoutClock(); renderCurrentTab();
+      saveState(); startWorkoutClock(); requestWakeLock(); renderCurrentTab();
     }
 
     function startWorkoutClock() {
@@ -1649,23 +1732,30 @@ function escHtml(str) {
     function renderInlinePlateHelper(exItem) {
       const ex = getExerciseById(exItem.exerciseId);
       const prof = getActiveProfile();
-      const targetW = Number(exItem.sets.find(s => s.type !== 'W')?.weight) || 40;
+      const targetKg = Number(exItem.sets.find(s => s.type !== 'W')?.weight) || 40;
+      const isLbs = state.settings.unit === 'lbs';
+      const targetDisp = displayWeight(targetKg);
+
       if (ex.equipment === 'Barbell/Dumbbell') {
-        const plates = calcPlatesPerSide(targetW, prof.barWeight || 20, prof.plates);
+        const barW = isLbs ? (prof.barWeight === 15 ? 35 : prof.barWeight === 10 ? 25 : prof.barWeight === 0 ? 0 : 45) : (prof.barWeight || 20);
+        const platesList = isLbs ? [45, 35, 25, 10, 5, 2.5] : prof.plates;
+        const plates = calcPlatesPerSide(targetDisp, barW, platesList);
         return `<div class="surface-elevated rounded-xl p-3 mb-3 text-xs text-center">
-          <div class="text-[10px] font-extrabold uppercase text-cyan-400 mb-1">Barbell (${displayWeight(targetW)} ${unitLabel()} · ${prof.barWeight || 20}kg bar)</div>
-          Per side: <b class="text-emerald-400">${plates.length ? plates.join(' + ') + ' kg' : 'Empty Bar'}</b>
+          <div class="text-[10px] font-extrabold uppercase text-cyan-400 mb-1">Barbell (${targetDisp} ${unitLabel()} · ${barW} ${unitLabel()} bar)</div>
+          Per side: <b class="text-emerald-400">${plates.length ? plates.join(' + ') + ' ' + unitLabel() : 'Empty Bar'}</b>
         </div>`;
       }
       if (ex.equipment === 'Dumbbell') {
+        const dbStep = isLbs ? 5 : (prof.dumbbellStep || 2);
         return `<div class="surface-elevated rounded-xl p-3 mb-3 text-xs flex items-center justify-between">
           <span class="font-bold text-cyan-400">Dumbbells</span>
-          <span><b>${displayWeight(targetW)} ${unitLabel()}</b> per hand · Step: ${prof.dumbbellStep}${unitLabel()}</span>
+          <span><b>${targetDisp} ${unitLabel()}</b> per hand · Step: ${dbStep} ${unitLabel()}</span>
         </div>`;
       }
+      const pinStep = isLbs ? 5 : (prof.machinePinStep || 2.5);
       return `<div class="surface-elevated rounded-xl p-3 mb-3 text-xs flex items-center justify-between">
         <span class="font-bold text-cyan-400">Machine / Cable Pin</span>
-        <span>Pin at <b>${displayWeight(targetW)} ${unitLabel()}</b> (Step: ${prof.machinePinStep}${unitLabel()})</span>
+        <span>Pin at <b>${targetDisp} ${unitLabel()}</b> (Step: ${pinStep} ${unitLabel()})</span>
       </div>`;
     }
 
@@ -1712,28 +1802,31 @@ function escHtml(str) {
                   </div>
                   <span class="text-xs text-muted">Prev: <b>${prevText}</b></span>
                 </div>
-                <div class="grid grid-cols-2 gap-2.5 mb-3">
+                <div class="grid grid-cols-2 gap-2.5 mb-2.5">
                   <div>
                     <div class="text-[10px] font-bold uppercase text-muted mb-1 text-center">Weight (${unitLabel()})</div>
                     <div class="flex items-center surface-card rounded-xl overflow-hidden h-12">
-                      <button onclick="stepSetField(${exIdx},${sIdx},'weight',-1)" class="w-11 h-full font-black text-lg text-muted hover:text-white">−</button>
+                      <button onclick="stepSetField(${exIdx},${sIdx},'weight',-1)" class="w-11 h-full font-black text-lg text-muted hover:text-emerald-400">−</button>
                       <input type="number" step="0.5" inputmode="decimal" value="${displayWeight(s.weight)}" onchange="updateSetField(${exIdx},${sIdx},'weight',this.value)" class="w-full bg-transparent text-center font-black text-lg focus:outline-none tabular-nums"/>
-                      <button onclick="stepSetField(${exIdx},${sIdx},'weight',1)" class="w-11 h-full font-black text-lg text-muted hover:text-white">+</button>
+                      <button onclick="stepSetField(${exIdx},${sIdx},'weight',1)" class="w-11 h-full font-black text-lg text-muted hover:text-emerald-400">+</button>
                     </div>
                   </div>
                   <div>
                     <div class="text-[10px] font-bold uppercase text-muted mb-1 text-center">${ex.isTimed ? 'Secs / Reps' : 'Reps'}</div>
                     <div class="flex items-center surface-card rounded-xl overflow-hidden h-12">
-                      <button onclick="stepSetField(${exIdx},${sIdx},'reps',-1)" class="w-11 h-full font-black text-lg text-muted hover:text-white">−</button>
+                      <button onclick="stepSetField(${exIdx},${sIdx},'reps',-1)" class="w-11 h-full font-black text-lg text-muted hover:text-emerald-400">−</button>
                       <input type="number" inputmode="numeric" value="${s.reps}" onchange="updateSetField(${exIdx},${sIdx},'reps',this.value)" class="w-full bg-transparent text-center font-black text-lg focus:outline-none tabular-nums"/>
-                      <button onclick="stepSetField(${exIdx},${sIdx},'reps',1)" class="w-11 h-full font-black text-lg text-muted hover:text-white">+</button>
+                      <button onclick="stepSetField(${exIdx},${sIdx},'reps',1)" class="w-11 h-full font-black text-lg text-muted hover:text-emerald-400">+</button>
                     </div>
                   </div>
                 </div>
-                <button onclick="toggleSetDone(${exIdx},${sIdx})" class="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-2 active:scale-[0.99] transition">
-                  <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
-                  Complete Set
-                </button>
+                <div class="flex gap-2">
+                  <button onclick="toggleSetDone(${exIdx},${sIdx})" class="flex-1 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-2 active:scale-[0.99] transition">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                    Complete Set
+                  </button>
+                  ${exItem.sets.some((st, idx2) => idx2 > sIdx && !st.done && st.type !== 'W') ? `<button onclick="applySetWeightToRemaining(${exIdx},${sIdx})" title="Apply this weight to all remaining sets" class="px-3 py-3 rounded-xl surface-card border border-emerald-500/35 text-emerald-400 font-extrabold text-xs shrink-0 hover:bg-emerald-500/10">Fill ↓</button>` : ''}
+                </div>
               </div>
             `;
           }
@@ -1758,15 +1851,15 @@ function escHtml(str) {
             <div class="flex items-start justify-between gap-2 mb-2">
               <div class="min-w-0">
                 <div class="flex items-center gap-1.5 flex-wrap">
-                  <h3 class="text-base font-extrabold text-emerald-400 cursor-pointer hover:underline truncate" onclick="openExerciseDetailModal('${ex.id}')">${ex.name}</h3>
-                  ${isSuperset ? `<span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300">SS-${exItem.superset}</span>` : ''}
+                  <h3 class="text-base font-extrabold text-emerald-400 cursor-pointer hover:underline truncate" onclick="openExerciseDetailModal('${escJs(ex.id)}')">${escHtml(ex.name)}</h3>
+                  ${isSuperset ? `<span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300">SS-${escHtml(exItem.superset)}</span>` : ''}
                 </div>
                 <p class="text-[11px] text-muted mt-0.5">Target: ${exItem.minReps}–${exItem.maxReps} ${ex.isTimed ? 'sec' : 'reps'} · Rest: ${exItem.rest}s</p>
               </div>
               <div class="flex items-center gap-1 shrink-0">
-                <button onclick="openExerciseDetailModal('${ex.id}')" title="Watch Quick Form Video" class="px-2.5 py-1.5 rounded-xl bg-rose-500/15 text-rose-400 border border-rose-500/35 text-[11px] font-extrabold flex items-center gap-1"><svg class="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>Video</button>
+                <button onclick="openExerciseDetailModal('${escJs(ex.id)}')" title="Watch Quick Form Video" class="px-2.5 py-1.5 rounded-xl bg-rose-500/15 text-rose-400 border border-rose-500/35 text-[11px] font-extrabold flex items-center gap-1"><svg class="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>Video</button>
                 <button onclick="openSwapExerciseModal(${exIdx})" title="Swap" class="p-2 rounded-xl surface-elevated text-muted"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4"/></svg></button>
-                <button onclick="openNoteModal('${ex.id}')" title="Machine Note" class="p-2 rounded-xl surface-elevated ${pinnedNote ? 'text-amber-400' : 'text-muted'}"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
+                <button onclick="openNoteModal('${escJs(ex.id)}')" title="Machine Note" class="p-2 rounded-xl surface-elevated ${pinnedNote ? 'text-amber-400' : 'text-muted'}"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
               </div>
             </div>
 
@@ -1774,15 +1867,15 @@ function escHtml(str) {
               <span class="inline-flex items-center"><button onclick="generateWarmupSets(${exIdx})" class="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-400 border border-amber-500/30 text-[11px] font-extrabold">+ Warm-Up</button>${infoBtn('warmup')}</span>
               <span class="inline-flex items-center"><button onclick="openPlateHelperIdx = openPlateHelperIdx === ${exIdx} ? null : ${exIdx}; renderCurrentTab();" class="px-2.5 py-1 rounded-lg bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 text-[11px] font-extrabold">Plates / Pin</button>${infoBtn('plates')}</span>
               ${exIdx < aw.exercises.length - 1 ? `<span class="inline-flex items-center"><button onclick="toggleSupersetLink(${exIdx})" class="px-2.5 py-1 rounded-lg surface-elevated text-[11px] font-bold text-muted hover:text-cyan-400">${(exItem.superset && aw.exercises[exIdx + 1].superset === exItem.superset) ? 'Unlink SS' : 'Link Superset ↓'}</button>${infoBtn('superset')}</span>` : ''}
-              ${(ex.isTimed || ex.isUnilateral) ? `<span class="inline-flex items-center"><button onclick="openUnilateralTimerModal('${ex.name}')" class="px-2.5 py-1 rounded-lg bg-violet-500/15 text-violet-300 border border-violet-500/30 text-[11px] font-extrabold">⏱ L/R Timer</button>${infoBtn('lr')}</span>` : ''}
+              ${(ex.isTimed || ex.isUnilateral) ? `<span class="inline-flex items-center"><button onclick="openUnilateralTimerModal('${escJs(ex.name)}')" class="px-2.5 py-1 rounded-lg bg-violet-500/15 text-violet-300 border border-violet-500/30 text-[11px] font-extrabold">⏱ L/R Timer</button>${infoBtn('lr')}</span>` : ''}
             </div>
 
             ${openPlateHelperIdx === exIdx ? renderInlinePlateHelper(exItem) : ''}
-            ${pinnedNote ? `<div class="text-xs bg-amber-500/10 border border-amber-500/25 text-amber-300 rounded-xl px-3 py-1.5 mb-2.5">📌 ${pinnedNote}</div>` : ''}
+            ${pinnedNote ? `<div class="text-xs bg-amber-500/10 border border-amber-500/25 text-amber-300 rounded-xl px-3 py-1.5 mb-2.5">📌 ${escHtml(pinnedNote)}</div>` : ''}
 
             ${prog ? `
               <div class="text-xs border rounded-xl px-3 py-2 mb-2.5 font-bold flex items-center justify-between gap-2 ${prog.color}">
-                <span onclick="showToast('${prog.reason.replace(/'/g, '')}', 'cyan')" class="cursor-pointer underline decoration-dotted flex items-center">⚡ ${prog.badge} ${infoBtn('overload')}</span>
+                <span onclick="showToast('${escJs(prog.reason)}', 'cyan')" class="cursor-pointer underline decoration-dotted flex items-center">⚡ ${escHtml(prog.badge)} ${infoBtn('overload')}</span>
                 <button onclick="applyOverloadWeight(${exIdx}, ${prog.suggestedKg}, ${prog.suggestedReps})" class="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 text-[11px] font-extrabold shrink-0">Apply</button>
               </div>
             ` : ''}
@@ -1806,11 +1899,11 @@ function escHtml(str) {
             <div class="flex items-center justify-between mb-2">
               <div class="truncate pr-2">
                 <div class="text-[10px] font-extrabold uppercase tracking-wider text-emerald-400">Active Session · Week ${state.periodization.currentWeek}</div>
-                <h2 class="text-base font-black truncate">${aw.routineName}</h2>
+                <h2 class="text-base font-black truncate">${escHtml(aw.routineName)}</h2>
               </div>
               <div class="flex items-center gap-2 shrink-0">
                 <button onclick="confirmCancelWorkout()" class="px-3 py-2 rounded-xl surface-elevated text-xs font-bold text-rose-400">Cancel</button>
-                <button onclick="finishWorkout()" class="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-xs">Finish</button>
+                <button onclick="openFinishWorkoutModal()" class="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-xs">Finish</button>
               </div>
             </div>
             <div class="grid grid-cols-3 gap-2 text-center">
@@ -1907,8 +2000,32 @@ function escHtml(str) {
     function deleteSet(exIdx, sIdx) { state.activeWorkout.exercises[exIdx].sets.splice(sIdx, 1); saveState(); renderCurrentTab(); }
     function removeExerciseFromWorkout(exIdx) { state.activeWorkout.exercises.splice(exIdx, 1); saveState(); renderCurrentTab(); }
     function applyOverloadWeight(exIdx, newKg, newReps) {
-      state.activeWorkout.exercises[exIdx].sets.forEach(s => { if (!s.done && s.type !== 'W') { s.weight = newKg; if (newReps) s.reps = newReps; } });
-      saveState(); renderCurrentTab(); showToast(`Applied ${displayWeight(newKg)} ${unitLabel()}`);
+      const exItem = state.activeWorkout.exercises[exIdx];
+      const ex = getExerciseById(exItem.exerciseId);
+      exItem.sets.forEach(s => {
+        if (!s.done && s.type !== 'W') {
+          if (newKg > 0) s.weight = newKg;
+          if (newReps) s.reps = newReps;
+        }
+      });
+      saveState(); renderCurrentTab();
+      if (newKg > 0) showToast(`Applied ${displayWeight(newKg)} ${unitLabel()}`);
+      else showToast(`Applied target: ${newReps} ${ex.isTimed ? 'sec' : 'reps'}`);
+    }
+
+    function applySetWeightToRemaining(exIdx, sIdx) {
+      const exItem = state.activeWorkout.exercises[exIdx];
+      const srcSet = exItem.sets[sIdx];
+      let updated = 0;
+      exItem.sets.forEach((s, i) => {
+        if (i > sIdx && !s.done && s.type !== 'W') {
+          s.weight = srcSet.weight;
+          if (!s.reps && srcSet.reps) s.reps = srcSet.reps;
+          updated++;
+        }
+      });
+      saveState(); renderCurrentTab();
+      if (updated) showToast(`Applied ${displayWeight(srcSet.weight) || 0} ${unitLabel()} to ${updated} remaining set${updated > 1 ? 's' : ''}`);
     }
 
     function openNoteModal(exerciseId) {
@@ -1916,11 +2033,11 @@ function escHtml(str) {
       openModal(`
         <div class="p-6">
           <h3 class="text-lg font-extrabold mb-1">Pinned Machine Note</h3>
-          <p class="text-xs text-muted mb-4">${ex.name}</p>
-          <textarea id="note-input" rows="3" class="w-full p-3 rounded-xl surface-elevated text-sm mb-4" placeholder="Seat height 4, pin notch...">${state.pinnedNotes[exerciseId] || ''}</textarea>
+          <p class="text-xs text-muted mb-4">${escHtml(ex.name)}</p>
+          <textarea id="note-input" rows="3" class="w-full p-3 rounded-xl surface-elevated text-sm mb-4" placeholder="Seat height 4, pin notch...">${escHtml(state.pinnedNotes[exerciseId] || '')}</textarea>
           <div class="flex gap-3">
             <button onclick="closeModal()" class="flex-1 py-3 rounded-xl surface-elevated font-bold text-sm">Cancel</button>
-            <button onclick="const v=document.getElementById('note-input').value.trim(); if(v) state.pinnedNotes['${exerciseId}']=v; else delete state.pinnedNotes['${exerciseId}']; saveState(); closeModal(); renderCurrentTab(); showToast('Saved');" class="flex-1 py-3 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-sm">Save</button>
+            <button onclick="const v=document.getElementById('note-input').value.trim(); if(v) state.pinnedNotes['${escJs(exerciseId)}']=v; else delete state.pinnedNotes['${escJs(exerciseId)}']; saveState(); closeModal(); renderCurrentTab(); showToast('Saved');" class="flex-1 py-3 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-sm">Save</button>
           </div>
         </div>
       `);
@@ -1935,16 +2052,16 @@ function escHtml(str) {
       openModal(`
         <div class="p-5 overflow-y-auto">
           <div class="flex items-center justify-between mb-3">
-            <div><h3 class="text-lg font-extrabold">Swap ${ex.name}</h3><p class="text-xs text-emerald-400">Filtered for ${prof.name}</p></div>
+            <div><h3 class="text-lg font-extrabold">Swap ${escHtml(ex.name)}</h3><p class="text-xs text-emerald-400">Filtered for ${escHtml(prof.name)}</p></div>
             <button onclick="closeModal()" class="p-1.5 rounded-lg surface-elevated text-muted">✕</button>
           </div>
           <div class="space-y-2 mb-4 max-h-64 overflow-y-auto">
-            ${compatible.map(s => `<button onclick="state.activeWorkout.exercises[${exIdx}].exerciseId='${s.id}'; saveState(); closeModal(); renderCurrentTab(); showToast('Swapped to ${s.name}');" class="w-full text-left p-3 rounded-xl surface-elevated hover:border-emerald-500 border border-transparent flex items-center justify-between">
-              <div><div class="font-bold text-sm">${s.name}</div><div class="text-xs text-muted">${s.primaryMuscles.join(', ')} · ${s.equipment}</div></div>
+            ${compatible.map(s => `<button onclick="state.activeWorkout.exercises[${exIdx}].exerciseId='${escJs(s.id)}'; saveState(); closeModal(); renderCurrentTab(); showToast('Swapped to ${escJs(s.name)}');" class="w-full text-left p-3 rounded-xl surface-elevated hover:border-emerald-500 border border-transparent flex items-center justify-between">
+              <div><div class="font-bold text-sm">${escHtml(s.name)}</div><div class="text-xs text-muted">${escHtml(s.primaryMuscles.join(', '))} · ${escHtml(s.equipment)}</div></div>
               <span class="text-xs font-bold text-emerald-400">Swap →</span>
             </button>`).join('')}
           </div>
-          ${others.length ? `<div class="text-xs font-bold uppercase text-muted mb-2">Other Equipment</div><div class="space-y-1.5 max-h-40 overflow-y-auto">${others.map(s => `<button onclick="state.activeWorkout.exercises[${exIdx}].exerciseId='${s.id}'; saveState(); closeModal(); renderCurrentTab();" class="w-full text-left p-2.5 rounded-xl surface-elevated text-xs font-semibold flex justify-between opacity-75"><span>${s.name}</span><span>${s.equipment}</span></button>`).join('')}</div>` : ''}
+          ${others.length ? `<div class="text-xs font-bold uppercase text-muted mb-2">Other Equipment</div><div class="space-y-1.5 max-h-40 overflow-y-auto">${others.map(s => `<button onclick="state.activeWorkout.exercises[${exIdx}].exerciseId='${escJs(s.id)}'; saveState(); closeModal(); renderCurrentTab(); showToast('Swapped to ${escJs(s.name)}');" class="w-full text-left p-2.5 rounded-xl surface-elevated text-xs font-semibold flex justify-between opacity-75"><span>${escHtml(s.name)}</span><span>${escHtml(s.equipment)}</span></button>`).join('')}</div>` : ''}
         </div>
       `);
     }
@@ -1954,8 +2071,8 @@ function escHtml(str) {
         <div class="p-5 overflow-y-auto">
           <div class="flex items-center justify-between mb-3"><h3 class="text-lg font-extrabold">Add Exercise</h3><button onclick="closeModal()" class="p-1.5 rounded-lg surface-elevated text-muted">✕</button></div>
           <div class="space-y-2 max-h-[65vh] overflow-y-auto">
-            ${state.exercises.map(e => `<button onclick="state.activeWorkout.exercises.push({exerciseId:'${e.id}',minReps:8,maxReps:12,rest:${e.defaultRest || 90},superset:null,sets:[{type:'N',weight:'',reps:10,rpe:'',done:false},{type:'N',weight:'',reps:10,rpe:'',done:false},{type:'N',weight:'',reps:10,rpe:'',done:false}]}); saveState(); closeModal(); renderCurrentTab();" class="w-full text-left p-3 rounded-xl surface-elevated flex items-center justify-between">
-              <div><div class="font-bold text-sm">${e.name}</div><div class="text-xs text-muted">${e.primaryMuscles.join(', ')} · ${e.equipment}</div></div>
+            ${state.exercises.map(e => `<button onclick="state.activeWorkout.exercises.push({exerciseId:'${escJs(e.id)}',minReps:${e.isTimed ? 30 : 8},maxReps:${e.isTimed ? 60 : 12},rest:${e.defaultRest || 90},superset:null,sets:[{type:'N',weight:'',reps:${e.isTimed ? 30 : 10},rpe:'',done:false},{type:'N',weight:'',reps:${e.isTimed ? 30 : 10},rpe:'',done:false},{type:'N',weight:'',reps:${e.isTimed ? 30 : 10},rpe:'',done:false}]}); saveState(); closeModal(); renderCurrentTab();" class="w-full text-left p-3 rounded-xl surface-elevated flex items-center justify-between">
+              <div><div class="font-bold text-sm">${escHtml(e.name)}</div><div class="text-xs text-muted">${escHtml(e.primaryMuscles.join(', '))} · ${escHtml(e.equipment)}</div></div>
               <span class="text-emerald-400 font-extrabold text-lg">+</span>
             </button>`).join('')}
           </div>
@@ -1965,128 +2082,266 @@ function escHtml(str) {
 
     function confirmCancelWorkout() {
       openConfirmModal('Cancel Workout?', 'Your current active workout will be discarded.', 'Discard', () => {
-        state.activeWorkout = null; stopRestTimer(); saveState(); renderCurrentTab();
+        state.activeWorkout = null; stopRestTimer(); releaseWakeLock(); saveState(); renderCurrentTab();
       }, true);
     }
 
-    function finishWorkout() {
+    function openFinishWorkoutModal() {
       const aw = state.activeWorkout, stats = calcActiveStats();
       if (stats.setsDone === 0) {
         openConfirmModal('No Working Sets Completed', 'Discard this empty session?', 'Discard', () => {
-          state.activeWorkout = null; stopRestTimer(); saveState(); renderCurrentTab();
+          state.activeWorkout = null; stopRestTimer(); releaseWakeLock(); saveState(); renderCurrentTab();
         }, true);
         return;
       }
+      const durationMin = Math.max(1, Math.round((Date.now() - aw.startedAt) / 60000));
+      const unfinished = stats.totalSets - stats.setsDone;
+      const baseRoutine = state.routines.find(r => r.id === aw.routineId);
+      let routineChanged = false;
+      if (baseRoutine) {
+        const curSig = aw.exercises.map(e => `${e.exerciseId}:${e.sets.filter(s => s.type !== 'W').length}:${e.superset || ''}`).join('|');
+        const baseSig = baseRoutine.exercises.map(e => `${e.exerciseId}:${e.sets}:${e.superset || ''}`).join('|');
+        routineChanged = curSig !== baseSig;
+      }
+
+      openModal(`
+        <div class="p-6 overflow-y-auto">
+          <div class="flex items-center justify-between mb-2">
+            <h3 class="text-lg font-black">Finish Workout?</h3>
+            <button onclick="closeModal()" class="p-1.5 rounded-lg surface-elevated text-muted">✕</button>
+          </div>
+          <p class="text-xs text-muted mb-4">${escHtml(aw.routineName)} · ${durationMin}m · ${stats.setsDone}/${stats.totalSets} working sets · ${displayWeight(stats.volKg)} ${unitLabel()}</p>
+          ${unfinished > 0 ? `<div class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs font-semibold mb-3">Note: ${unfinished} working set${unfinished > 1 ? 's are' : ' is'} still unchecked and won't be logged.</div>` : ''}
+          <label class="text-[11px] font-bold uppercase text-muted block mb-1">Session Note (optional)</label>
+          <textarea id="finish-session-note" rows="2" placeholder="Felt strong, bumped chest press weight..." class="w-full p-2.5 rounded-xl surface-elevated text-xs mb-3"></textarea>
+          ${baseRoutine ? `
+            <label class="flex items-start gap-2.5 p-3 rounded-xl surface-elevated mb-4 cursor-pointer">
+              <input id="finish-update-routine" type="checkbox" ${routineChanged ? 'checked' : ''} class="mt-0.5 accent-emerald-500 w-4 h-4 shrink-0"/>
+              <span class="text-xs leading-snug"><b class="block">Update "${escHtml(baseRoutine.name)}" template</b><span class="text-muted text-[11px]">Save any swapped/added exercises, set counts, or supersets to this routine.</span></span>
+            </label>
+          ` : ''}
+          <div class="flex gap-2.5">
+            <button onclick="closeModal()" class="flex-1 py-3 rounded-xl surface-elevated font-bold text-sm">Keep Training</button>
+            <button onclick="commitFinishWorkout()" class="flex-1 py-3 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-sm">Save &amp; Finish</button>
+          </div>
+        </div>
+      `);
+    }
+
+    function commitFinishWorkout() {
+      const aw = state.activeWorkout;
+      if (!aw) return;
+      const stats = calcActiveStats();
+      const sessionNote = (document.getElementById('finish-session-note')?.value || '').trim();
+      const shouldUpdateRoutine = !!document.getElementById('finish-update-routine')?.checked;
+
+      if (shouldUpdateRoutine) {
+        const baseRoutine = state.routines.find(r => r.id === aw.routineId);
+        if (baseRoutine) {
+          baseRoutine.exercises = aw.exercises.map(e => ({
+            exerciseId: e.exerciseId,
+            sets: Math.max(1, e.sets.filter(s => s.type !== 'W').length),
+            minReps: e.minReps || 8,
+            maxReps: e.maxReps || 12,
+            rest: e.rest || 90,
+            ...(e.superset ? { superset: e.superset } : {})
+          }));
+        }
+      }
+
       const durationSec = Math.max(60, Math.floor((Date.now() - aw.startedAt) / 1000));
       const prsBroken = [];
       aw.exercises.forEach(exItem => {
         const ex = getExerciseById(exItem.exerciseId), prevPR = getExercisePRs(exItem.exerciseId);
-        let bestW = 0, best1 = 0;
+        let bestW = 0, best1 = 0, bestR = 0;
         exItem.sets.forEach(s => {
           if (!s.done || s.type === 'W') return;
           const w = Number(s.weight) || 0, r = Number(s.reps) || 0;
           if (w > bestW) bestW = w;
+          if (r > bestR) bestR = r;
           const e1 = calcEpley1RM(w, r); if (e1 > best1) best1 = e1;
         });
         if (bestW > prevPR.bestWeight && prevPR.bestWeight > 0) prsBroken.push({ exercise: ex.name, type: 'Weight PR', val: `${displayWeight(bestW)} ${unitLabel()}` });
         else if (best1 > prevPR.best1RM && prevPR.best1RM > 0) prsBroken.push({ exercise: ex.name, type: '1RM PR', val: `${displayWeight(best1)} ${unitLabel()}` });
+        else if (bestW === 0 && isBodyweightOrTimed(ex) && bestR > prevPR.bestReps && prevPR.bestReps > 0) {
+          prsBroken.push({ exercise: ex.name, type: ex.isTimed ? 'Hold PR' : 'Reps PR', val: `${bestR} ${ex.isTimed ? 'sec' : 'reps'}` });
+        }
       });
 
       const rec = {
         id: aw.id, dateISO: new Date().toISOString(), routineId: aw.routineId, routineName: aw.routineName,
-        durationSec, totalVolume: stats.volKg, setsCompleted: stats.setsDone, prsBroken,
+        durationSec, totalVolume: stats.volKg, setsCompleted: stats.setsDone, prsBroken, note: sessionNote,
         exercises: aw.exercises.map(e => ({ exerciseId: e.exerciseId, name: getExerciseById(e.exerciseId).name, sets: e.sets.filter(s => s.done) })).filter(e => e.sets.length > 0)
       };
       state.history.push(rec);
       state.activeWorkout = null;
       stopRestTimer();
+      releaseWakeLock();
       saveState(); renderCurrentTab();
 
       openModal(`
         <div class="p-6 text-center">
           <div class="w-16 h-16 mx-auto mb-3 rounded-2xl bg-gradient-to-br from-emerald-500 to-cyan-500 flex items-center justify-center text-3xl">🏆</div>
           <h3 class="text-2xl font-black">Workout Complete!</h3>
-          <p class="text-sm text-muted mb-4">${rec.routineName}</p>
+          <p class="text-sm text-muted mb-4">${escHtml(rec.routineName)}</p>
           <div class="grid grid-cols-3 gap-2 mb-4">
             <div class="surface-elevated rounded-xl p-3"><div class="text-[10px] text-muted font-bold">Time</div><div class="text-lg font-black text-cyan-400">${Math.round(durationSec / 60)}m</div></div>
             <div class="surface-elevated rounded-xl p-3"><div class="text-[10px] text-muted font-bold">Volume</div><div class="text-lg font-black">${displayWeight(stats.volKg)}</div></div>
             <div class="surface-elevated rounded-xl p-3"><div class="text-[10px] text-muted font-bold">Sets</div><div class="text-lg font-black text-emerald-400">${stats.setsDone}</div></div>
           </div>
-          ${prsBroken.length ? `<div class="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 mb-4 text-left text-xs font-bold text-amber-300">🔥 PRs: ${prsBroken.map(p => `${p.exercise} (${p.val})`).join(', ')}</div>` : ''}
+          ${prsBroken.length ? `<div class="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 mb-4 text-left text-xs font-bold text-amber-300">🔥 PRs: ${prsBroken.map(p => `${escHtml(p.exercise)} (${escHtml(p.val)})`).join(', ')}</div>` : ''}
+          ${shouldUpdateRoutine ? `<div class="text-xs text-emerald-400 font-bold mb-3">✓ Base routine updated</div>` : ''}
           <button onclick="closeModal(); switchTab('history');" class="w-full py-3.5 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-sm">View in History</button>
         </div>
       `);
     }
 
-    /* Rest & Unilateral L/R Timers */
+    /* Rest & Unilateral L/R Timers (Timestamp-driven for lock-screen accuracy) */
     function startRestTimer(seconds) {
-      restSecondsTotal = seconds; restSecondsLeft = seconds; restPaused = false;
+      restSecondsTotal = seconds;
+      restSecondsLeft = seconds;
+      restEndTime = Date.now() + seconds * 1000;
+      restPaused = false;
       document.getElementById('rest-timer-bar').classList.remove('hidden');
       document.getElementById('rest-pause-btn').textContent = 'Pause';
       updateRestTimerUI();
       if (restTimerInterval) clearInterval(restTimerInterval);
-      restTimerInterval = setInterval(() => {
-        if (restPaused) return;
-        restSecondsLeft--;
-        if (restSecondsLeft <= 0) { stopRestTimer(); playBeep(); showToast('Rest complete — Next set!', 'cyan'); }
-        else updateRestTimerUI();
-      }, 1000);
+      restTimerInterval = setInterval(tickRestTimer, 250);
+    }
+    function tickRestTimer() {
+      if (restPaused || !restEndTime) return;
+      const left = Math.ceil((restEndTime - Date.now()) / 1000);
+      if (left <= 0) {
+        stopRestTimer();
+        playBeep();
+        showToast('Rest complete — Next set!', 'cyan');
+      } else if (left !== restSecondsLeft) {
+        restSecondsLeft = left;
+        updateRestTimerUI();
+      }
     }
     function updateRestTimerUI() {
-      document.getElementById('rest-timer-display').textContent = formatMMSS(restSecondsLeft);
+      document.getElementById('rest-timer-display').textContent = formatMMSS(Math.max(0, restSecondsLeft));
       document.getElementById('rest-timer-progress').style.width = Math.max(0, Math.min(100, (restSecondsLeft / restSecondsTotal) * 100)) + '%';
     }
-    function adjustRestTimer(d) { restSecondsLeft = Math.max(5, restSecondsLeft + d); if (restSecondsLeft > restSecondsTotal) restSecondsTotal = restSecondsLeft; updateRestTimerUI(); }
-    function toggleRestPause() { restPaused = !restPaused; document.getElementById('rest-pause-btn').textContent = restPaused ? 'Resume' : 'Pause'; }
-    function stopRestTimer() { if (restTimerInterval) clearInterval(restTimerInterval); document.getElementById('rest-timer-bar').classList.add('hidden'); }
+    function adjustRestTimer(d) {
+      if (restPaused) {
+        restSecondsLeft = Math.max(5, restSecondsLeft + d);
+      } else {
+        restEndTime = Math.max(Date.now() + 5000, restEndTime + d * 1000);
+        restSecondsLeft = Math.ceil((restEndTime - Date.now()) / 1000);
+      }
+      if (restSecondsLeft > restSecondsTotal) restSecondsTotal = restSecondsLeft;
+      updateRestTimerUI();
+    }
+    function toggleRestPause() {
+      restPaused = !restPaused;
+      if (restPaused) {
+        restSecondsLeft = Math.max(1, Math.ceil((restEndTime - Date.now()) / 1000));
+      } else {
+        restEndTime = Date.now() + restSecondsLeft * 1000;
+      }
+      document.getElementById('rest-pause-btn').textContent = restPaused ? 'Resume' : 'Pause';
+      updateRestTimerUI();
+    }
+    function stopRestTimer() {
+      if (restTimerInterval) clearInterval(restTimerInterval);
+      restTimerInterval = null;
+      restEndTime = 0;
+      document.getElementById('rest-timer-bar').classList.add('hidden');
+    }
 
     function openUnilateralTimerModal(title) {
-      uniState = { side: 'L', secLeft: 30, total: 30, running: false };
-      renderUnilateralModal(title);
+      clearInterval(uniInterval);
+      uniInterval = null;
+      uniState = { title: title || 'Unilateral / Hold', side: 'L', secLeft: 30, total: 30, endTime: 0, running: false };
+      renderUnilateralModal();
     }
-    function renderUnilateralModal(title) {
+    function setUniDuration(sec) {
+      clearInterval(uniInterval);
+      uniInterval = null;
+      uniState = { ...uniState, side: 'L', secLeft: sec, total: sec, endTime: 0, running: false };
+      renderUnilateralModal();
+    }
+    function renderUnilateralModal() {
       openModal(`
         <div class="p-6 text-center">
-          <h3 class="text-lg font-extrabold mb-1">${title} — L/R Timer</h3>
+          <h3 class="text-lg font-extrabold mb-1">${escHtml(uniState.title)} — L/R Timer</h3>
           <p class="text-xs text-muted mb-4">Auto-switches from Left to Right with audio cue</p>
           <div class="flex justify-center gap-2 mb-4">
-            ${[30, 45, 60].map(sec => `<button onclick="uniState={side:'L',secLeft:${sec},total:${sec},running:false}; clearInterval(uniInterval); renderUnilateralModal('${title}');" class="px-3 py-1.5 rounded-xl text-xs font-bold ${uniState.total === sec ? 'bg-cyan-500 text-slate-950' : 'surface-elevated'}">${sec}s / side</button>`).join('')}
+            ${[30, 45, 60].map(sec => `<button onclick="setUniDuration(${sec})" class="px-3 py-1.5 rounded-xl text-xs font-bold ${uniState.total === sec ? 'bg-cyan-500 text-slate-950' : 'surface-elevated'}">${sec}s / side</button>`).join('')}
           </div>
           <div id="uni-side-badge" class="inline-block px-4 py-1 rounded-full text-xs font-black uppercase mb-2 ${uniState.side === 'L' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-cyan-500/20 text-cyan-400'}">${uniState.side === 'L' ? 'LEFT SIDE' : 'RIGHT SIDE'}</div>
           <div id="uni-display" class="text-5xl font-black tabular-nums mb-5">${formatMMSS(uniState.secLeft)}</div>
           <div class="flex gap-3 mb-3">
             <button id="uni-btn" onclick="toggleUniTimer()" class="flex-1 py-3 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-sm">${uniState.running ? 'Pause' : 'Start'}</button>
-            <button onclick="clearInterval(uniInterval); uniState.running=false; uniState.side='L'; uniState.secLeft=uniState.total; renderUnilateralModal('${title}');" class="px-5 py-3 rounded-xl surface-elevated font-bold text-sm">Reset</button>
+            <button onclick="setUniDuration(uniState.total)" class="px-5 py-3 rounded-xl surface-elevated font-bold text-sm">Reset</button>
           </div>
           <button onclick="closeModal()" class="text-xs font-bold text-muted">Close</button>
         </div>
       `);
     }
+    function tickUniTimer() {
+      if (!uniState.running || !uniState.endTime) return;
+      const left = Math.ceil((uniState.endTime - Date.now()) / 1000);
+      const btn = document.getElementById('uni-btn');
+      if (left <= 0) {
+        if (uniState.side === 'L') {
+          playBeep(1046);
+          uniState.side = 'R';
+          uniState.secLeft = uniState.total;
+          uniState.endTime = Date.now() + uniState.total * 1000;
+          const b = document.getElementById('uni-side-badge');
+          if (b) {
+            b.textContent = 'RIGHT SIDE';
+            b.className = 'inline-block px-4 py-1 rounded-full text-xs font-black uppercase mb-2 bg-cyan-500/20 text-cyan-400';
+          }
+          showToast('Switch to RIGHT side!', 'cyan');
+        } else {
+          playBeep(880);
+          clearInterval(uniInterval);
+          uniInterval = null;
+          uniState.running = false;
+          uniState.secLeft = 0;
+          uniState.endTime = 0;
+          showToast('Both sides complete!');
+          if (btn) btn.textContent = 'Done';
+        }
+      } else {
+        uniState.secLeft = left;
+      }
+      const d = document.getElementById('uni-display');
+      if (d) d.textContent = formatMMSS(Math.max(0, uniState.secLeft));
+    }
     function toggleUniTimer() {
+      if (uniState.secLeft <= 0) { setUniDuration(uniState.total); return; }
       uniState.running = !uniState.running;
       const btn = document.getElementById('uni-btn');
       if (btn) btn.textContent = uniState.running ? 'Pause' : 'Resume';
       if (uniState.running) {
-        uniInterval = setInterval(() => {
-          uniState.secLeft--;
-          if (uniState.secLeft <= 0) {
-            if (uniState.side === 'L') {
-              playBeep(1046); uniState.side = 'R'; uniState.secLeft = uniState.total;
-              const b = document.getElementById('uni-side-badge');
-              if (b) { b.textContent = 'RIGHT SIDE'; b.className = 'inline-block px-4 py-1 rounded-full text-xs font-black uppercase mb-2 bg-cyan-500/20 text-cyan-400'; }
-              showToast('Switch to RIGHT side!', 'cyan');
-            } else {
-              playBeep(880); clearInterval(uniInterval); uniState.running = false;
-              showToast('Both sides complete!'); if (btn) btn.textContent = 'Done';
-            }
-          }
-          const d = document.getElementById('uni-display');
-          if (d) d.textContent = formatMMSS(Math.max(0, uniState.secLeft));
-        }, 1000);
-      } else clearInterval(uniInterval);
+        uniState.endTime = Date.now() + uniState.secLeft * 1000;
+        clearInterval(uniInterval);
+        uniInterval = setInterval(tickUniTimer, 250);
+      } else {
+        uniState.secLeft = Math.max(1, Math.ceil((uniState.endTime - Date.now()) / 1000));
+        clearInterval(uniInterval);
+        uniInterval = null;
+      }
     }
 
-    /* Routine Editor with Any-Day Toggle Pills */
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      if (state.activeWorkout) {
+        const f = formatMMSS(Math.floor((Date.now() - state.activeWorkout.startedAt) / 1000));
+        const h = document.getElementById('hud-elapsed'), p = document.getElementById('resume-timer-text');
+        if (h) h.textContent = f; if (p) p.textContent = f;
+        requestWakeLock();
+      }
+      if (restEndTime && !restPaused) tickRestTimer();
+      if (uniState.running) tickUniTimer();
+    });
+
+    /* Upgraded Routine Editor (Reorder, Rep Range, Rest, Supersets, Duplicate, Custom Templates) */
     function openRoutineEditor(routineId) {
       const existing = routineId ? state.routines.find(r => r.id === routineId) : null;
       window._editingRoutine = existing ? JSON.parse(JSON.stringify(existing)) : {
@@ -2095,40 +2350,168 @@ function escHtml(str) {
       if (!Array.isArray(window._editingRoutine.days)) window._editingRoutine.days = [];
       renderRoutineEditorModal();
     }
+    function syncEditingRoutineInputs() {
+      const r = window._editingRoutine;
+      if (!r) return;
+      const nameEl = document.getElementById('re-name');
+      const minsEl = document.getElementById('re-mins');
+      if (nameEl) r.name = nameEl.value;
+      if (minsEl) r.estMinutes = Math.max(5, parseInt(minsEl.value, 10) || 45);
+    }
     function toggleEditingRoutineDay(day) {
+      syncEditingRoutineInputs();
       const r = window._editingRoutine;
       if (r.days.includes(day)) r.days = r.days.filter(d => d !== day);
       else r.days.push(day);
       renderRoutineEditorModal();
     }
+    function moveEditingExercise(idx, dir) {
+      syncEditingRoutineInputs();
+      const list = window._editingRoutine.exercises;
+      const target = idx + dir;
+      if (target < 0 || target >= list.length) return;
+      const tmp = list[idx];
+      list[idx] = list[target];
+      list[target] = tmp;
+      renderRoutineEditorModal();
+    }
+    function addEditingExercise() {
+      syncEditingRoutineInputs();
+      const exId = document.getElementById('re-add-ex').value;
+      const ex = getExerciseById(exId);
+      window._editingRoutine.exercises.push({
+        exerciseId: exId,
+        sets: 3,
+        minReps: ex.isTimed ? 30 : 8,
+        maxReps: ex.isTimed ? 60 : 12,
+        rest: ex.defaultRest || 90,
+        superset: null
+      });
+      renderRoutineEditorModal();
+    }
+    function duplicateEditingRoutine() {
+      syncEditingRoutineInputs();
+      const copy = JSON.parse(JSON.stringify(window._editingRoutine));
+      copy.id = 'r_' + Date.now();
+      copy.name = (copy.name.trim() || 'Routine') + ' (Copy)';
+      state.routines.push(copy);
+      saveState();
+      closeModal();
+      renderCurrentTab();
+      showToast(`Duplicated as "${copy.name}"`);
+    }
+    function saveEditingAsTemplate() {
+      syncEditingRoutineInputs();
+      const ed = window._editingRoutine;
+      if (!ed.exercises.length) { showToast('Add at least 1 exercise first', 'red'); return; }
+      if (!Array.isArray(state.customTemplates)) state.customTemplates = [];
+      state.customTemplates.unshift({
+        id: 'ctpl_' + Date.now(),
+        name: (ed.name || '').trim() || 'Custom Template',
+        category: 'Custom',
+        estMinutes: ed.estMinutes || 45,
+        desc: `${ed.exercises.length} exercises · Created from Routine Editor`,
+        exercises: JSON.parse(JSON.stringify(ed.exercises))
+      });
+      saveState();
+      showToast(`Saved "${(ed.name || '').trim() || 'Custom Template'}" to Templates!`);
+    }
+    function saveEditingRoutine() {
+      syncEditingRoutineInputs();
+      const ed = window._editingRoutine;
+      ed.name = (ed.name || '').trim() || 'Routine';
+      ed.exercises.forEach(item => {
+        item.sets = Math.max(1, parseInt(item.sets, 10) || 3);
+        item.minReps = Math.max(1, parseInt(item.minReps, 10) || 8);
+        item.maxReps = Math.max(item.minReps, parseInt(item.maxReps, 10) || 12);
+        item.rest = Math.max(15, parseInt(item.rest, 10) || 90);
+        if (!item.superset) delete item.superset;
+      });
+      const i = state.routines.findIndex(x => x.id === ed.id);
+      if (i >= 0) state.routines[i] = ed; else state.routines.push(ed);
+      saveState(); closeModal(); renderCurrentTab();
+      showToast('Routine saved');
+    }
     function renderRoutineEditorModal() {
       const r = window._editingRoutine;
+      const isExisting = state.routines.some(x => x.id === r.id);
       openModal(`
         <div class="p-5 overflow-y-auto">
-          <div class="flex items-center justify-between mb-3"><h3 class="text-lg font-extrabold">Routine Editor</h3><button onclick="closeModal()" class="p-1.5 rounded-lg surface-elevated text-muted">✕</button></div>
-          <input id="re-name" value="${r.name}" placeholder="Routine Name" class="w-full p-2.5 rounded-xl surface-elevated text-sm font-bold mb-3"/>
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-lg font-extrabold">${isExisting ? 'Edit Routine' : 'New Routine'}</h3>
+            <button onclick="closeModal()" class="p-1.5 rounded-lg surface-elevated text-muted">✕</button>
+          </div>
+          <div class="grid grid-cols-[1fr_84px] gap-2 mb-3">
+            <input id="re-name" value="${escHtml(r.name)}" placeholder="Routine Name" class="p-2.5 rounded-xl surface-elevated text-sm font-bold"/>
+            <div class="relative">
+              <input id="re-mins" type="number" min="5" max="180" value="${r.estMinutes || 45}" class="w-full p-2.5 pr-6 rounded-xl surface-elevated text-sm font-bold text-center"/>
+              <span class="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-bold text-muted">m</span>
+            </div>
+          </div>
           <div class="mb-3">
-            <div class="text-[10px] font-bold uppercase text-muted mb-1.5">Scheduled Days (leave empty for Any Day / Flexible)</div>
+            <div class="text-[10px] font-bold uppercase text-muted mb-1.5">Scheduled Days (empty = Any Day / Flexible)</div>
             <div class="flex flex-wrap gap-1.5">
               ${WEEK_DAYS.map(d => `<button type="button" onclick="toggleEditingRoutineDay('${d}')" class="px-2.5 py-1.5 rounded-lg text-xs font-extrabold ${r.days.includes(d) ? 'bg-emerald-500 text-slate-950' : 'surface-elevated text-muted'}">${d}</button>`).join('')}
             </div>
           </div>
-          <div class="space-y-1.5 mb-3 max-h-48 overflow-y-auto">
-            ${r.exercises.map((item, idx) => `<div class="p-2 rounded-xl surface-elevated flex items-center justify-between text-xs">
-              <span class="font-bold truncate pr-2">${getExerciseById(item.exerciseId).name}</span>
-              <div class="flex items-center gap-1 shrink-0">
-                <input type="number" value="${item.sets}" onchange="window._editingRoutine.exercises[${idx}].sets=parseInt(this.value)||3" class="w-9 p-1 rounded bg-black/30 text-center font-bold"/>×<input type="number" value="${item.maxReps}" onchange="window._editingRoutine.exercises[${idx}].maxReps=parseInt(this.value)||12" class="w-9 p-1 rounded bg-black/30 text-center font-bold"/>
-                <button onclick="window._editingRoutine.exercises.splice(${idx},1); renderRoutineEditorModal();" class="text-rose-400 px-1">✕</button>
-              </div>
-            </div>`).join('')}
+
+          <div class="space-y-2 mb-3 max-h-60 overflow-y-auto pr-0.5">
+            ${r.exercises.map((item, idx) => {
+              const ex = getExerciseById(item.exerciseId);
+              return `
+              <div class="p-2.5 rounded-xl surface-elevated text-xs space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-1 min-w-0">
+                    <div class="flex flex-col">
+                      <button type="button" onclick="moveEditingExercise(${idx},-1)" ${idx === 0 ? 'disabled' : ''} class="text-[10px] leading-none px-1 ${idx === 0 ? 'opacity-25' : 'text-muted hover:text-emerald-400'}">▲</button>
+                      <button type="button" onclick="moveEditingExercise(${idx},1)" ${idx === r.exercises.length - 1 ? 'disabled' : ''} class="text-[10px] leading-none px-1 ${idx === r.exercises.length - 1 ? 'opacity-25' : 'text-muted hover:text-emerald-400'}">▼</button>
+                    </div>
+                    <span class="font-extrabold truncate">${escHtml(ex.name)}</span>
+                  </div>
+                  <button type="button" onclick="syncEditingRoutineInputs(); window._editingRoutine.exercises.splice(${idx},1); renderRoutineEditorModal();" class="text-rose-400 px-1.5 font-bold shrink-0">✕</button>
+                </div>
+                <div class="grid grid-cols-5 gap-1.5 text-center">
+                  <div>
+                    <div class="text-[9px] uppercase text-muted font-bold mb-0.5">Sets</div>
+                    <input type="number" min="1" max="15" value="${item.sets}" onchange="window._editingRoutine.exercises[${idx}].sets=parseInt(this.value)||3" class="w-full p-1 rounded-lg bg-black/20 text-center font-bold"/>
+                  </div>
+                  <div>
+                    <div class="text-[9px] uppercase text-muted font-bold mb-0.5">Min ${ex.isTimed ? 's' : ''}</div>
+                    <input type="number" min="1" value="${item.minReps}" onchange="window._editingRoutine.exercises[${idx}].minReps=parseInt(this.value)||8" class="w-full p-1 rounded-lg bg-black/20 text-center font-bold"/>
+                  </div>
+                  <div>
+                    <div class="text-[9px] uppercase text-muted font-bold mb-0.5">Max ${ex.isTimed ? 's' : ''}</div>
+                    <input type="number" min="1" value="${item.maxReps}" onchange="window._editingRoutine.exercises[${idx}].maxReps=parseInt(this.value)||12" class="w-full p-1 rounded-lg bg-black/20 text-center font-bold"/>
+                  </div>
+                  <div>
+                    <div class="text-[9px] uppercase text-muted font-bold mb-0.5">Rest s</div>
+                    <input type="number" step="15" min="15" value="${item.rest || 90}" onchange="window._editingRoutine.exercises[${idx}].rest=parseInt(this.value)||90" class="w-full p-1 rounded-lg bg-black/20 text-center font-bold"/>
+                  </div>
+                  <div>
+                    <div class="text-[9px] uppercase text-muted font-bold mb-0.5">Superset</div>
+                    <select onchange="window._editingRoutine.exercises[${idx}].superset=this.value||null" class="w-full p-1 rounded-lg bg-black/20 text-center font-bold">
+                      <option value="" ${!item.superset ? 'selected' : ''}>—</option>
+                      ${['A', 'B', 'C', 'D'].map(t => `<option value="${t}" ${item.superset === t ? 'selected' : ''}>SS-${t}</option>`).join('')}
+                    </select>
+                  </div>
+                </div>
+              </div>`;
+            }).join('') || `<div class="text-center py-4 text-xs text-muted surface-elevated rounded-xl">No exercises yet. Pick one below to add.</div>`}
           </div>
-          <div class="flex gap-2 mb-4">
-            <select id="re-add-ex" class="flex-1 p-2 rounded-xl surface-elevated text-xs font-semibold">${state.exercises.map(e => `<option value="${e.id}">${e.name}</option>`).join('')}</select>
-            <button onclick="window._editingRoutine.exercises.push({exerciseId:document.getElementById('re-add-ex').value,sets:3,minReps:8,maxReps:12,rest:90}); renderRoutineEditorModal();" class="px-3.5 py-2 rounded-xl bg-cyan-500 text-slate-950 font-extrabold text-xs">+ Add</button>
+
+          <div class="flex gap-2 mb-3">
+            <select id="re-add-ex" class="flex-1 p-2.5 rounded-xl surface-elevated text-xs font-semibold">${state.exercises.map(e => `<option value="${escJs(e.id)}">${escHtml(e.name)}</option>`).join('')}</select>
+            <button type="button" onclick="addEditingExercise()" class="px-3.5 py-2 rounded-xl bg-cyan-500 text-slate-950 font-extrabold text-xs">+ Add</button>
           </div>
+
+          <div class="flex flex-wrap gap-2 mb-3">
+            <button type="button" onclick="saveEditingAsTemplate()" class="flex-1 py-2 rounded-xl surface-elevated text-xs font-bold text-cyan-400">★ Save as Template</button>
+            ${isExisting ? `<button type="button" onclick="duplicateEditingRoutine()" class="flex-1 py-2 rounded-xl surface-elevated text-xs font-bold">Duplicate</button>` : ''}
+          </div>
+
           <div class="flex gap-2">
-            ${state.routines.some(x => x.id === r.id) ? `<button onclick="state.routines=state.routines.filter(x=>x.id!=='${r.id}'); saveState(); closeModal(); renderCurrentTab();" class="px-4 py-3 rounded-xl bg-rose-500/20 text-rose-400 font-bold text-xs">Delete</button>` : ''}
-            <button onclick="const ed=window._editingRoutine; ed.name=document.getElementById('re-name').value.trim()||'Routine'; const i=state.routines.findIndex(x=>x.id===ed.id); if(i>=0) state.routines[i]=ed; else state.routines.push(ed); saveState(); closeModal(); renderCurrentTab();" class="flex-1 py-3 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-sm">Save Routine</button>
+            ${isExisting ? `<button type="button" onclick="state.routines=state.routines.filter(x=>x.id!=='${escJs(r.id)}'); saveState(); closeModal(); renderCurrentTab(); showToast('Routine deleted','red');" class="px-4 py-3 rounded-xl bg-rose-500/20 text-rose-400 font-bold text-xs">Delete</button>` : ''}
+            <button type="button" onclick="saveEditingRoutine()" class="flex-1 py-3 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-sm">Save Routine</button>
           </div>
         </div>
       `);
@@ -2137,15 +2520,42 @@ function escHtml(str) {
     /*************************************************************************
      * 11. TAB 2: GUIDES (36 VERIFIED YOUTUBE SHORT VIDEOS — ZERO CANVAS GIFS)
      *************************************************************************/
-    function renderGuidesTab(container) {
+    function getFilteredGuidesHTML() {
       const prof = getActiveProfile();
+      const q = guidesSearch.trim().toLowerCase();
       const filtered = state.exercises.filter(ex => {
-        const ms = ex.name.toLowerCase().includes(guidesSearch.toLowerCase()) || ex.primaryMuscles.some(m => m.toLowerCase().includes(guidesSearch.toLowerCase()));
+        const ms = !q || ex.name.toLowerCase().includes(q) || ex.primaryMuscles.some(m => m.toLowerCase().includes(q));
         const mm = guidesFilterMuscle === 'All' || ex.primaryMuscles.includes(guidesFilterMuscle) || ex.secondaryMuscles.includes(guidesFilterMuscle);
         const me = !guidesFilterEquipOnly || prof.types.includes(ex.equipment);
         return ms && mm && me;
       });
+      if (!filtered.length) {
+        return `<div class="col-span-full surface-card rounded-2xl p-6 text-center text-xs text-muted">No exercises match "${escHtml(guidesSearch)}".</div>`;
+      }
+      return filtered.map(ex => `
+        <div onclick="openExerciseDetailModal('${escJs(ex.id)}')" class="surface-card rounded-2xl p-4 cursor-pointer hover:border-emerald-500/50 transition flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5 mb-1 flex-wrap">
+              <span class="text-[10px] font-bold px-1.5 py-0.5 rounded surface-elevated text-muted">${escHtml(ex.equipment)}</span>
+              ${ex.youtubeId ? `<span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400">▶ ${escHtml(ex.duration || 'Short')}</span>` : ''}
+            </div>
+            <h3 class="font-extrabold text-sm truncate">${escHtml(ex.name)}</h3>
+            <p class="text-xs text-emerald-400 font-semibold mt-0.5">${escHtml(ex.primaryMuscles.join(', '))}</p>
+          </div>
+          <div class="w-10 h-10 rounded-xl bg-rose-500/15 text-rose-400 flex items-center justify-center shrink-0">
+            <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+          </div>
+        </div>
+      `).join('');
+    }
 
+    function updateGuidesGrid() {
+      const grid = document.getElementById('guides-grid');
+      if (grid) grid.innerHTML = getFilteredGuidesHTML();
+    }
+
+    function renderGuidesTab(container) {
+      const prof = getActiveProfile();
       container.innerHTML = `
         <div class="animate-fade-in">
           <div class="flex items-center justify-between mb-3">
@@ -2156,29 +2566,13 @@ function escHtml(str) {
             <button onclick="openCreateExerciseModal()" class="px-3 py-2 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-xs">+ Custom</button>
           </div>
           <div class="flex gap-2 mb-2.5">
-            <input type="text" value="${guidesSearch}" oninput="guidesSearch=this.value; renderCurrentTab();" placeholder="Search 36 exercises or muscles..." class="flex-1 px-3.5 py-2.5 rounded-xl surface-card text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"/>
-            <button onclick="guidesFilterEquipOnly=!guidesFilterEquipOnly; renderCurrentTab();" class="px-3 rounded-xl text-xs font-bold border ${guidesFilterEquipOnly ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400' : 'surface-card text-muted'}">${prof.name.split(' ')[0]} Only</button>
+            <input type="text" value="${escHtml(guidesSearch)}" oninput="guidesSearch=this.value; updateGuidesGrid();" placeholder="Search ${state.exercises.length} exercises or muscles..." class="flex-1 px-3.5 py-2.5 rounded-xl surface-card text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"/>
+            <button onclick="guidesFilterEquipOnly=!guidesFilterEquipOnly; renderCurrentTab();" class="px-3 rounded-xl text-xs font-bold border ${guidesFilterEquipOnly ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400' : 'surface-card text-muted'}">${escHtml(prof.name.split(' ')[0])} Only</button>
           </div>
           <div class="flex gap-1.5 overflow-x-auto no-scrollbar pb-2 mb-4">
             ${['All', ...ALL_MUSCLES].map(m => `<button onclick="guidesFilterMuscle='${m}'; renderCurrentTab();" class="px-3 py-1.5 rounded-full text-xs font-bold shrink-0 ${guidesFilterMuscle === m ? 'bg-emerald-500 text-slate-950' : 'surface-card text-muted'}">${m}</button>`).join('')}
           </div>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            ${filtered.map(ex => `
-              <div onclick="openExerciseDetailModal('${ex.id}')" class="surface-card rounded-2xl p-4 cursor-pointer hover:border-emerald-500/50 transition flex items-center justify-between gap-3">
-                <div class="min-w-0">
-                  <div class="flex items-center gap-1.5 mb-1 flex-wrap">
-                    <span class="text-[10px] font-bold px-1.5 py-0.5 rounded surface-elevated text-muted">${ex.equipment}</span>
-                    ${ex.youtubeId ? `<span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400">▶ ${ex.duration || 'Short'}</span>` : ''}
-                  </div>
-                  <h3 class="font-extrabold text-sm truncate">${ex.name}</h3>
-                  <p class="text-xs text-emerald-400 font-semibold mt-0.5">${ex.primaryMuscles.join(', ')}</p>
-                </div>
-                <div class="w-10 h-10 rounded-xl bg-rose-500/15 text-rose-400 flex items-center justify-center shrink-0">
-                  <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
-                </div>
-              </div>
-            `).join('')}
-          </div>
+          <div id="guides-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-3">${getFilteredGuidesHTML()}</div>
         </div>
       `;
     }
@@ -2198,8 +2592,8 @@ function escHtml(str) {
         <div class="p-5 overflow-y-auto">
           <div class="flex items-start justify-between gap-2 mb-3">
             <div>
-              <h3 class="text-xl font-black">${ex.name}</h3>
-              <p class="text-xs text-muted">${ex.equipment} · Primary: <span class="text-emerald-400 font-bold">${ex.primaryMuscles.join(', ')}</span>${ex.secondaryMuscles?.length ? ` · Secondary: ${ex.secondaryMuscles.join(', ')}` : ''}</p>
+              <h3 class="text-xl font-black">${escHtml(ex.name)}</h3>
+              <p class="text-xs text-muted">${escHtml(ex.equipment)} · Primary: <span class="text-emerald-400 font-bold">${escHtml(ex.primaryMuscles.join(', '))}</span>${ex.secondaryMuscles?.length ? ` · Secondary: ${escHtml(ex.secondaryMuscles.join(', '))}` : ''}</p>
             </div>
             <button onclick="closeModal()" class="p-2 rounded-xl surface-elevated text-muted">✕</button>
           </div>
@@ -2243,7 +2637,7 @@ function escHtml(str) {
             <div class="surface-elevated rounded-xl p-2"><div class="text-[10px] text-muted font-bold flex items-center justify-center">Best PR ${infoBtn('pr')}</div><div class="text-sm font-black text-emerald-400">${displayWeight(prs.bestWeight)} ${unitLabel()}</div></div>
             <div class="surface-elevated rounded-xl p-2"><div class="text-[10px] text-muted font-bold flex items-center justify-center">Est. 1RM ${infoBtn('1rm')}</div><div class="text-sm font-black text-cyan-400">${displayWeight(prs.best1RM)} ${unitLabel()}</div></div>
             <div class="surface-elevated rounded-xl p-2"><div class="text-[10px] text-muted font-bold flex items-center justify-center">Best Vol ${infoBtn('vol')}</div><div class="text-sm font-black">${displayWeight(prs.bestSetVol)}</div></div>
-          </div>` : ''}
+          </div>` : (isBodyweightOrTimed(ex) && prs.bestReps > 0 ? `<div class="surface-elevated rounded-xl p-2.5 mb-4 text-center"><div class="text-[10px] text-muted font-bold flex items-center justify-center">Best ${ex.isTimed ? 'Hold / Interval' : 'Reps'} PR ${infoBtn('pr')}</div><div class="text-base font-black text-emerald-400">${prs.bestReps} ${ex.isTimed ? 'sec' : 'reps'}</div></div>` : '')}
 
           <div class="mb-4">
             <h4 class="text-xs font-extrabold uppercase text-emerald-400 mb-2">Setup &amp; Execution</h4>
@@ -2255,8 +2649,8 @@ function escHtml(str) {
           <div class="surface-elevated rounded-2xl p-3">
             <label class="text-xs font-extrabold text-amber-400 mb-1.5 block">📌 Pinned Machine Setup Note</label>
             <div class="flex gap-2">
-              <input id="detail-note-input" value="${note}" placeholder="Seat height 4, pin notch..." class="flex-1 px-3 py-2 rounded-xl bg-black/20 text-xs"/>
-              <button onclick="state.pinnedNotes['${ex.id}']=document.getElementById('detail-note-input').value.trim(); saveState(); showToast('Note saved');" class="px-3.5 py-2 rounded-xl bg-amber-500 text-slate-950 font-extrabold text-xs">Save</button>
+              <input id="detail-note-input" value="${escHtml(note)}" placeholder="Seat height 4, pin notch..." class="flex-1 px-3 py-2 rounded-xl bg-black/20 text-xs"/>
+              <button onclick="state.pinnedNotes['${escJs(ex.id)}']=document.getElementById('detail-note-input').value.trim(); saveState(); showToast('Note saved');" class="px-3.5 py-2 rounded-xl bg-amber-500 text-slate-950 font-extrabold text-xs">Save</button>
             </div>
           </div>
         </div>
@@ -2292,7 +2686,9 @@ function escHtml(str) {
       const monthName = viewDate.toLocaleDateString('en-AU', { month: 'long', year: 'numeric' });
       const firstDayIdx = (viewDate.getDay() + 6) % 7;
       const daysInMonth = new Date(year, month + 1, 0).getDate();
-      const workoutDates = new Set(state.history.map(h => h.dateISO.slice(0, 10)));
+      const workoutDates = new Set(state.history.map(h => toLocalDateStr(h.dateISO)));
+      const monthPrefix = `${year}-${String(month + 1).padStart(2, '0')}`;
+      const thisMonthCount = state.history.filter(h => toLocalDateStr(h.dateISO).startsWith(monthPrefix)).length;
 
       let calCells = '';
       for (let i = 0; i < firstDayIdx; i++) calCells += `<div></div>`;
@@ -2303,15 +2699,16 @@ function escHtml(str) {
         calCells += `<button onclick="historySelectedDate=historySelectedDate==='${iso}'?null:'${iso}'; renderCurrentTab();" class="h-9 rounded-xl flex flex-col items-center justify-center text-xs font-bold ${sel ? 'bg-emerald-500 text-slate-950' : has ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-muted'}"><span>${d}</span>${has ? `<span class="w-1.5 h-1.5 rounded-full ${sel ? 'bg-slate-950' : 'bg-emerald-400'}"></span>` : ''}</button>`;
       }
 
-      const list = [...state.history].reverse().filter(h => !historySelectedDate || h.dateISO.slice(0, 10) === historySelectedDate);
+      const list = [...state.history].reverse().filter(h => !historySelectedDate || toLocalDateStr(h.dateISO) === historySelectedDate);
       const totalVol = state.history.reduce((a, h) => a + (h.totalVolume || 0), 0);
+      const selectedDateLabel = historySelectedDate ? new Date(historySelectedDate + 'T12:00:00').toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' }) : '';
 
       container.innerHTML = `
         <div class="animate-fade-in">
           <div class="grid grid-cols-3 gap-2 mb-4 text-center">
             <div class="surface-card rounded-2xl p-3"><div class="text-[10px] font-bold text-muted uppercase">Sessions</div><div class="text-xl font-black text-emerald-400">${state.history.length}</div></div>
             <div class="surface-card rounded-2xl p-3"><div class="text-[10px] font-bold text-muted uppercase">Total Vol</div><div class="text-lg font-black">${displayWeight(totalVol)}</div></div>
-            <div class="surface-card rounded-2xl p-3"><div class="text-[10px] font-bold text-muted uppercase">This Month</div><div class="text-xl font-black text-cyan-400">${state.history.filter(h => h.dateISO.startsWith(`${year}-${String(month + 1).padStart(2, '0')}`)).length}</div></div>
+            <div class="surface-card rounded-2xl p-3"><div class="text-[10px] font-bold text-muted uppercase">This Month</div><div class="text-xl font-black text-cyan-400">${thisMonthCount}</div></div>
           </div>
 
           <div class="surface-card rounded-2xl p-4 mb-4">
@@ -2324,26 +2721,34 @@ function escHtml(str) {
             <div class="grid grid-cols-7 gap-1">${calCells}</div>
           </div>
 
+          ${historySelectedDate ? `
+            <div class="surface-card rounded-2xl px-3.5 py-2.5 mb-3 border-emerald-500/35 flex items-center justify-between gap-2">
+              <span class="text-xs font-bold">Filtering: <span class="text-emerald-400">${selectedDateLabel}</span></span>
+              <button onclick="historySelectedDate=null; renderCurrentTab();" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-400 text-xs font-extrabold">Show All</button>
+            </div>
+          ` : ''}
+
           <div class="space-y-3">
             ${list.map(h => `
               <details class="surface-card rounded-2xl p-4">
                 <summary class="list-none cursor-pointer flex items-center justify-between">
                   <div>
-                    <div class="text-[11px] font-bold text-emerald-400">${formatDateShort(h.dateISO)} · ${Math.round((h.durationSec || 2700) / 60)}m</div>
-                    <h4 class="font-extrabold text-sm">${h.routineName}</h4>
+                    <div class="text-[11px] font-bold text-emerald-400">${formatDateShort(h.dateISO)} · ${Math.round((h.durationSec || 2700) / 60)}m${h.note ? ' · 📝' : ''}</div>
+                    <h4 class="font-extrabold text-sm">${escHtml(h.routineName)}</h4>
                     <div class="text-xs text-muted">${h.setsCompleted} sets · ${displayWeight(h.totalVolume)} ${unitLabel()}</div>
                   </div>
                   <span class="text-xs text-muted">▼</span>
                 </summary>
                 <div class="mt-3 pt-3 border-t border-white/10 space-y-2">
-                  ${h.exercises.map(ex => `<div><div class="text-xs font-bold text-cyan-400">${ex.name}</div><div class="flex flex-wrap gap-1 mt-1">${ex.sets.map((s, i) => `<span class="px-2 py-0.5 rounded-lg surface-elevated text-[11px]">${s.type === 'W' ? 'W' : i + 1}: ${displayWeight(s.weight)}×${s.reps}</span>`).join('')}</div></div>`).join('')}
+                  ${h.note ? `<div class="text-xs bg-amber-500/10 border border-amber-500/25 text-amber-300 rounded-xl px-3 py-2">📝 ${escHtml(h.note)}</div>` : ''}
+                  ${h.exercises.map(ex => `<div><div class="text-xs font-bold text-cyan-400">${escHtml(ex.name)}</div><div class="flex flex-wrap gap-1 mt-1">${ex.sets.map((s, i) => `<span class="px-2 py-0.5 rounded-lg surface-elevated text-[11px]">${s.type === 'W' ? 'W' : i + 1}: ${s.weight ? `${displayWeight(s.weight)}×` : ''}${s.reps}</span>`).join('')}</div></div>`).join('')}
                   <div class="flex gap-2 pt-2">
-                    ${state.routines.some(r => r.id === h.routineId) ? `<button onclick="startWorkoutFromRoutine('${h.routineId}'); switchTab('train');" class="flex-1 py-2 rounded-xl bg-emerald-500/15 text-emerald-400 text-xs font-extrabold">Repeat Routine</button>` : ''}
-                    <button onclick="deleteHistoryEntry('${h.id}')" class="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-400 text-xs font-bold">Delete</button>
+                    ${state.routines.some(r => r.id === h.routineId) ? `<button onclick="startWorkoutFromRoutine('${escJs(h.routineId)}'); switchTab('train');" class="flex-1 py-2 rounded-xl bg-emerald-500/15 text-emerald-400 text-xs font-extrabold">Repeat Routine</button>` : ''}
+                    <button onclick="deleteHistoryEntry('${escJs(h.id)}')" class="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-400 text-xs font-bold">Delete</button>
                   </div>
                 </div>
               </details>
-            `).join('') || `<div class="surface-card rounded-2xl p-8 text-center text-xs text-muted">No workouts logged yet.</div>`}
+            `).join('') || `<div class="surface-card rounded-2xl p-8 text-center text-xs text-muted">${historySelectedDate ? `No workouts logged on ${selectedDateLabel}.` : 'No workouts logged yet.'}</div>`}
           </div>
         </div>
       `;
@@ -2371,11 +2776,19 @@ function escHtml(str) {
 
       const prCards = state.exercises.map(ex => {
         const pr = getExercisePRs(ex.id);
-        if (pr.bestWeight <= 0) return '';
-        return `<div class="surface-elevated rounded-xl p-3 flex items-center justify-between">
-          <div class="min-w-0"><div class="font-bold text-xs truncate">${ex.name}</div><div class="text-[11px] text-muted">1RM: <b class="text-cyan-400">${displayWeight(pr.best1RM)} ${unitLabel()}</b></div></div>
-          <div class="text-sm font-black text-emerald-400 shrink-0">${displayWeight(pr.bestWeight)} ${unitLabel()}</div>
-        </div>`;
+        if (pr.bestWeight > 0) {
+          return `<div class="surface-elevated rounded-xl p-3 flex items-center justify-between">
+            <div class="min-w-0"><div class="font-bold text-xs truncate">${escHtml(ex.name)}</div><div class="text-[11px] text-muted">1RM: <b class="text-cyan-400">${displayWeight(pr.best1RM)} ${unitLabel()}</b></div></div>
+            <div class="text-sm font-black text-emerald-400 shrink-0">${displayWeight(pr.bestWeight)} ${unitLabel()}</div>
+          </div>`;
+        }
+        if (isBodyweightOrTimed(ex) && pr.bestReps > 0) {
+          return `<div class="surface-elevated rounded-xl p-3 flex items-center justify-between">
+            <div class="min-w-0"><div class="font-bold text-xs truncate">${escHtml(ex.name)}</div><div class="text-[11px] text-muted">${ex.isTimed ? 'Best Hold / Interval' : 'Bodyweight Best'}</div></div>
+            <div class="text-sm font-black text-emerald-400 shrink-0">${pr.bestReps} ${ex.isTimed ? 'sec' : 'reps'}</div>
+          </div>`;
+        }
+        return '';
       }).filter(Boolean).join('');
 
       container.innerHTML = `
@@ -2650,7 +3063,48 @@ function escHtml(str) {
       return plates;
     }
 
+    function updatePlateCalcUI() {
+      const el = document.getElementById('plate-calc-output');
+      if (!el) return;
+      const plates = calcPlatesPerSide(plateTarget, plateBar);
+      el.textContent = plates.length ? `${plates.join(' + ')} ${unitLabel()}` : 'Empty Bar';
+    }
+
+    function update1RMCalcUI() {
+      const el = document.getElementById('rm-calc-output');
+      if (!el) return;
+      el.textContent = `${calcEpley1RM(rmWeight, rmReps)} ${unitLabel()}`;
+    }
+
+    function setWeightUnit(newUnit) {
+      if (state.settings.unit === newUnit) return;
+      const barMapToLbs = { 20: 45, 15: 35, 10: 25, 0: 0 };
+      const barMapToKg = { 45: 20, 35: 15, 25: 10, 0: 0 };
+      if (newUnit === 'lbs') {
+        plateTarget = Math.round((plateTarget * 2.20462) / 5) * 5;
+        plateBar = barMapToLbs[plateBar] ?? 45;
+        rmWeight = Math.round((rmWeight * 2.20462) / 5) * 5;
+      } else {
+        plateTarget = Math.round((plateTarget / 2.20462) / 2.5) * 2.5;
+        plateBar = barMapToKg[plateBar] ?? 20;
+        rmWeight = Math.round((rmWeight / 2.20462) / 2.5) * 2.5;
+      }
+      state.settings.unit = newUnit;
+      saveState();
+      renderCurrentTab();
+    }
+
+    function toggleKeepAwake() {
+      state.settings.keepAwake = !state.settings.keepAwake;
+      saveState();
+      if (state.settings.keepAwake && state.activeWorkout) requestWakeLock();
+      else releaseWakeLock();
+      renderCurrentTab();
+    }
+
     function renderToolsTab(container) {
+      const barPresets = state.settings.unit === 'lbs' ? [45, 35, 25, 0] : [20, 15, 10, 0];
+      if (!barPresets.includes(plateBar)) plateBar = barPresets[0];
       const plates = calcPlatesPerSide(plateTarget, plateBar);
       const est1RM = calcEpley1RM(rmWeight, rmReps);
 
@@ -2661,9 +3115,9 @@ function escHtml(str) {
             <h3 class="text-base font-extrabold mb-3">Equipment Profiles</h3>
             <div class="space-y-2">
               ${state.equipmentProfiles.map(p => `
-                <div onclick="state.activeProfileId='${p.id}'; saveState(); renderCurrentTab(); showToast('Active: ${p.name}');" class="p-3 rounded-xl border cursor-pointer flex items-center justify-between ${p.id === state.activeProfileId ? 'bg-emerald-500/15 border-emerald-500/40' : 'surface-elevated border-transparent'}">
+                <div onclick="state.activeProfileId='${escJs(p.id)}'; saveState(); renderCurrentTab(); showToast('Active: ${escJs(p.name)}');" class="p-3 rounded-xl border cursor-pointer flex items-center justify-between ${p.id === state.activeProfileId ? 'bg-emerald-500/15 border-emerald-500/40' : 'surface-elevated border-transparent'}">
                   <div>
-                    <div class="text-xs font-extrabold">${p.name}</div>
+                    <div class="text-xs font-extrabold">${escHtml(p.name)}</div>
                     <div class="text-[10px] text-muted">Pin ${p.machinePinStep}${unitLabel()} · DB ${p.dumbbellStep}${unitLabel()}</div>
                   </div>
                   ${p.id === state.activeProfileId ? `<span class="text-xs font-black text-emerald-400">Active ✓</span>` : ''}
@@ -2676,30 +3130,31 @@ function escHtml(str) {
           <div class="surface-card rounded-2xl p-4">
             <h3 class="text-base font-extrabold mb-3 flex items-center">Barbell Plate Calculator ${infoBtn('plates')}</h3>
             <div class="grid grid-cols-2 gap-2.5 mb-3">
-              <input type="number" step="2.5" value="${plateTarget}" oninput="plateTarget=parseFloat(this.value)||0; renderCurrentTab();" class="p-2.5 rounded-xl surface-elevated text-sm font-black"/>
-              <select onchange="plateBar=parseFloat(this.value); renderCurrentTab();" class="p-2.5 rounded-xl surface-elevated text-sm font-bold">
-                ${[20, 15, 10, 0].map(b => `<option value="${b}" ${plateBar === b ? 'selected' : ''}>Bar: ${b} ${unitLabel()}</option>`).join('')}
+              <input type="number" step="2.5" value="${plateTarget}" oninput="plateTarget=parseFloat(this.value)||0; updatePlateCalcUI();" class="p-2.5 rounded-xl surface-elevated text-sm font-black"/>
+              <select onchange="plateBar=parseFloat(this.value); updatePlateCalcUI();" class="p-2.5 rounded-xl surface-elevated text-sm font-bold">
+                ${barPresets.map(b => `<option value="${b}" ${plateBar === b ? 'selected' : ''}>Bar: ${b} ${unitLabel()}</option>`).join('')}
               </select>
             </div>
-            <p class="text-xs text-center text-muted">Per side: <b class="text-emerald-400">${plates.length ? plates.join(' + ') + ' ' + unitLabel() : 'Empty Bar'}</b></p>
+            <p class="text-xs text-center text-muted">Per side: <b id="plate-calc-output" class="text-emerald-400">${plates.length ? plates.join(' + ') + ' ' + unitLabel() : 'Empty Bar'}</b></p>
           </div>
 
           <!-- 1RM Calculator -->
           <div class="surface-card rounded-2xl p-4">
             <h3 class="text-base font-extrabold mb-3 flex items-center">1RM &amp; Warm-Up Calculator ${infoBtn('1rm')}</h3>
             <div class="grid grid-cols-2 gap-2.5 mb-3">
-              <input type="number" value="${rmWeight}" oninput="rmWeight=parseFloat(this.value)||0; renderCurrentTab();" class="p-2.5 rounded-xl surface-elevated text-sm font-black"/>
-              <input type="number" value="${rmReps}" oninput="rmReps=parseInt(this.value)||1; renderCurrentTab();" class="p-2.5 rounded-xl surface-elevated text-sm font-black"/>
+              <input type="number" value="${rmWeight}" oninput="rmWeight=parseFloat(this.value)||0; update1RMCalcUI();" class="p-2.5 rounded-xl surface-elevated text-sm font-black"/>
+              <input type="number" value="${rmReps}" oninput="rmReps=parseInt(this.value)||1; update1RMCalcUI();" class="p-2.5 rounded-xl surface-elevated text-sm font-black"/>
             </div>
-            <div class="text-center text-sm font-bold">Est. 1RM: <span class="text-xl font-black text-emerald-400">${est1RM} ${unitLabel()}</span></div>
+            <div class="text-center text-sm font-bold">Est. 1RM: <span id="rm-calc-output" class="text-xl font-black text-emerald-400">${est1RM} ${unitLabel()}</span></div>
           </div>
 
           <!-- Settings -->
           <div class="surface-card rounded-2xl p-4 space-y-3 text-xs">
             <h3 class="text-base font-extrabold flex items-center">Settings ${infoBtn('pwa')}</h3>
-            <div class="flex justify-between items-center"><span class="font-bold flex items-center">Unit ${infoBtn('units')}</span><div class="flex gap-1"><button onclick="state.settings.unit='kg'; saveState(); renderCurrentTab();" class="px-3 py-1 rounded-lg font-bold ${state.settings.unit === 'kg' ? 'bg-emerald-500 text-slate-950' : 'surface-elevated'}">kg</button><button onclick="state.settings.unit='lbs'; saveState(); renderCurrentTab();" class="px-3 py-1 rounded-lg font-bold ${state.settings.unit === 'lbs' ? 'bg-emerald-500 text-slate-950' : 'surface-elevated'}">lbs</button></div></div>
+            <div class="flex justify-between items-center"><span class="font-bold flex items-center">Unit ${infoBtn('units')}</span><div class="flex gap-1"><button onclick="setWeightUnit('kg')" class="px-3 py-1 rounded-lg font-bold ${state.settings.unit === 'kg' ? 'bg-emerald-500 text-slate-950' : 'surface-elevated'}">kg</button><button onclick="setWeightUnit('lbs')" class="px-3 py-1 rounded-lg font-bold ${state.settings.unit === 'lbs' ? 'bg-emerald-500 text-slate-950' : 'surface-elevated'}">lbs</button></div></div>
             <div class="flex justify-between items-center"><span class="font-bold flex items-center">Show RPE Column ${infoBtn('rpe')}</span><button onclick="state.settings.showRpe=!state.settings.showRpe; saveState(); renderCurrentTab();" class="px-3 py-1 rounded-lg font-bold ${state.settings.showRpe ? 'bg-emerald-500 text-slate-950' : 'surface-elevated'}">${state.settings.showRpe ? 'ON' : 'OFF'}</button></div>
             <div class="flex justify-between items-center"><span class="font-bold">Timer Audio &amp; Vibrate</span><button onclick="state.settings.sound=!state.settings.sound; saveState(); renderCurrentTab();" class="px-3 py-1 rounded-lg font-bold ${state.settings.sound ? 'bg-emerald-500 text-slate-950' : 'surface-elevated'}">${state.settings.sound ? 'ON' : 'OFF'}</button></div>
+            <div class="flex justify-between items-center"><span class="font-bold">Keep Screen Awake (Workouts)</span><button onclick="toggleKeepAwake()" class="px-3 py-1 rounded-lg font-bold ${state.settings.keepAwake ? 'bg-emerald-500 text-slate-950' : 'surface-elevated'}">${state.settings.keepAwake ? 'ON' : 'OFF'}</button></div>
           </div>
 
           <!-- Data Management: Export, Demo, Reset Week & Full App Reset -->
@@ -2728,13 +3183,17 @@ function escHtml(str) {
      * 15. EXPORT / IMPORT / DEMO DATA / RESET WEEK & FULL APP RESET
      *************************************************************************/
     function exportCSV() {
+      const escCsv = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
       let csv = 'Date,Routine,Exercise,Set,Type,Weight_kg,Reps,RPE\n';
       state.history.forEach(h => {
-        h.exercises.forEach(ex => ex.sets.forEach((s, i) => { csv += `${h.dateISO.slice(0, 10)},"${h.routineName}","${ex.name}",${i + 1},${s.type},${s.weight || 0},${s.reps || 0},${s.rpe || ''}\n`; }));
+        const localDate = toLocalDateStr(h.dateISO);
+        h.exercises.forEach(ex => ex.sets.forEach((s, i) => {
+          csv += `${localDate},${escCsv(h.routineName)},${escCsv(ex.name)},${i + 1},${s.type},${s.weight || 0},${s.reps || 0},${s.rpe || ''}\n`;
+        }));
       });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-      a.download = `ironflow_${new Date().toISOString().slice(0, 10)}.csv`;
+      a.download = `ironflow_${toLocalDateStr(new Date())}.csv`;
       a.click();
       showToast('CSV exported!');
     }
@@ -2742,7 +3201,7 @@ function escHtml(str) {
     function exportJSON() {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
-      a.download = `ironflow_backup_${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `ironflow_backup_${toLocalDateStr(new Date())}.json`;
       a.click();
       showToast('JSON backup saved');
     }
@@ -2797,18 +3256,21 @@ function escHtml(str) {
     }
 
     function confirmResetWeek() {
+      const weekStart = getStartOfCurrentWeek();
+      const thisWeekCount = state.history.filter(h => new Date(h.dateISO) >= weekStart).length;
       openConfirmModal(
-        'Reset Week?',
-        'This keeps all your routines, templates, equipment profiles, and settings, but deletes all logged workouts and resets muscle recovery to 100%.',
-        'Reset Week',
+        'Reset Current Week?',
+        `This removes ${thisWeekCount} workout(s) logged since Monday (${toLocalDateStr(weekStart)}) and resets muscle recovery to 100%. All earlier history, PRs, routines, and settings are kept.`,
+        'Reset This Week',
         () => {
-          state.history = [];
+          state.history = state.history.filter(h => new Date(h.dateISO) < weekStart);
           state.sorenessOverrides = {};
           state.activeWorkout = null;
           stopRestTimer();
+          releaseWakeLock();
           saveState();
           renderCurrentTab();
-          showToast('Week reset — recovery back to 100%!');
+          showToast('Current week reset — recovery back to 100%!');
         },
         false
       );
@@ -2848,7 +3310,7 @@ function escHtml(str) {
     window.onload = async function () {
       applyTheme();
       await loadAllPhotos();
-      if (state.activeWorkout) startWorkoutClock();
+      if (state.activeWorkout) { startWorkoutClock(); requestWakeLock(); }
       renderCurrentTab();
     };
   </script>
