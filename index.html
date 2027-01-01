@@ -695,6 +695,8 @@
     const SNAPSHOT_KEY = 'ironflow_state_snapshot_v1';
     const CORRUPT_KEY_PREFIX = 'ironflow_corrupt_backup_';
     const CURRENT_SCHEMA_VERSION = 2;
+    const FEEDBACK_EMAIL = 'kustomize93@gmail.com';
+    const MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024; // 5 MB
 
     let storagePersisted = null; // true | false | null (unsupported)
     let storageRecoveryNotice = null;
@@ -731,13 +733,11 @@
     // Add future schema upgrades here (e.g., 3: (s) => { ... })
     const MIGRATIONS = {
       2: (s) => {
-        // 1. Ensure backupMeta exists without resetting user history
         s.backupMeta = { ...getDefaultState().backupMeta, ...(s.backupMeta || {}) };
         if (s.backupMeta.workoutsSinceBackup === 0 && Array.isArray(s.history) && s.history.length > 0 && !s.backupMeta.lastBackupAt) {
           s.backupMeta.workoutsSinceBackup = s.history.length;
         }
 
-        // 2. Merge any newly added default exercises without overwriting custom/edited ones
         if (!Array.isArray(s.exercises)) s.exercises = [];
         const existingIds = new Set(s.exercises.map(e => e.id));
         DEFAULT_EXERCISES.forEach(defEx => {
@@ -746,7 +746,6 @@
           }
         });
 
-        // 3. Repair broken StrengthLog guide URL on existing saved exercises
         s.exercises.forEach(ex => {
           if (ex.guideUrl === 'https://www.strengthlog.com/chest-supported-row/') {
             ex.guideUrl = 'https://www.strengthlog.com/seated-machine-row/';
@@ -822,6 +821,13 @@
     let progressChartMetric = '1rm'; // '1rm' | 'weight' | 'volume'
     let chartInstances = {};
 
+    // Feedback draft state (kept across minor Tools re-renders)
+    let feedbackDraft = {
+      category: 'Bug Report',
+      email: '',
+      message: ''
+    };
+
     // Timers
     let workoutElapsedInterval = null;
     let restTimerInterval = null;
@@ -848,7 +854,6 @@
         return migratedState;
       } catch (e) {
         console.error('Failed to load state:', e);
-        // Quarantine unreadable data instead of silently overwriting it
         try {
           localStorage.setItem(CORRUPT_KEY_PREFIX + Date.now(), raw);
         } catch (_) {}
@@ -972,7 +977,7 @@
       el.className = `px-4 py-2.5 rounded-2xl border font-bold text-xs shadow-xl text-center animate-fade-in ${colors}`;
       el.textContent = msg;
       container.appendChild(el);
-      setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity 0.25s'; setTimeout(() => el.remove(), 250); }, 2400);
+      setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity 0.25s'; setTimeout(() => el.remove(), 250); }, 2800);
     }
 
     function openModal(html) {
@@ -1458,14 +1463,12 @@
               <button onclick="cycleSetType(${exIdx}, ${sIdx})" title="Tap to change set type (Working / Warm-up / Drop / Failure)" class="h-8 w-8 rounded-lg font-extrabold text-xs flex items-center justify-center ${badgeStyle}">${escapeHtml(s.type)}</button>
               <div class="text-[11px] text-muted text-center tabular-nums truncate">${prevText}</div>
 
-              <!-- Weight Input with -/+ -->
               <div class="flex items-center surface-elevated rounded-lg overflow-hidden h-9">
                 <button onclick="stepSetField(${exIdx}, ${sIdx}, 'weight', -1)" class="px-2 h-full text-muted hover:text-white font-bold text-sm">−</button>
                 <input type="number" step="0.5" inputmode="decimal" value="${displayWeight(s.weight)}" onchange="updateSetField(${exIdx}, ${sIdx}, 'weight', this.value)" placeholder="0" class="w-full bg-transparent text-center font-bold text-sm focus:outline-none tabular-nums" />
                 <button onclick="stepSetField(${exIdx}, ${sIdx}, 'weight', 1)" class="px-2 h-full text-muted hover:text-white font-bold text-sm">+</button>
               </div>
 
-              <!-- Reps Input with -/+ -->
               <div class="flex items-center surface-elevated rounded-lg overflow-hidden h-9">
                 <button onclick="stepSetField(${exIdx}, ${sIdx}, 'reps', -1)" class="px-2 h-full text-muted hover:text-white font-bold text-sm">−</button>
                 <input type="number" inputmode="numeric" value="${s.reps}" onchange="updateSetField(${exIdx}, ${sIdx}, 'reps', this.value)" placeholder="0" class="w-full bg-transparent text-center font-bold text-sm focus:outline-none tabular-nums" />
@@ -1476,12 +1479,10 @@
                 <button onclick="cycleRpe(${exIdx}, ${sIdx})" class="h-9 rounded-lg surface-elevated text-xs font-bold ${s.rpe ? 'text-cyan-400' : 'text-muted'}">${s.rpe || 'RPE'}</button>
               ` : ''}
 
-              <!-- Checkmark -->
               <button onclick="toggleSetDone(${exIdx}, ${sIdx})" class="h-9 w-10 rounded-xl flex items-center justify-center transition ${s.done ? 'bg-emerald-500 text-slate-950 shadow-md shadow-emerald-500/30' : 'surface-elevated text-muted hover:text-emerald-400'}">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
               </button>
 
-              <!-- Delete Set -->
               <button onclick="deleteSet(${exIdx}, ${sIdx})" title="Remove set" class="h-8 w-7 flex items-center justify-center text-muted hover:text-rose-400 transition">
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
               </button>
@@ -2645,7 +2646,7 @@
     }
 
     /*************************************************************************
-     * 12. TAB 5: TOOLS & SETTINGS (PLATE CALC, 1RM, BACKUP STATUS, PWA)
+     * 12. TAB 5: TOOLS, SETTINGS, BACKUPS & FEEDBACK FORM
      *************************************************************************/
     let plateTarget = 80;
     let plateBar = 20;
@@ -2663,6 +2664,99 @@
         }
       });
       return plates;
+    }
+
+    function handleFeedbackFileChange(e) {
+      const input = e.target;
+      const file = input.files && input.files[0];
+      const previewWrap = document.getElementById('fb-preview-wrap');
+      const previewImg = document.getElementById('fb-preview-img');
+      const fileMeta = document.getElementById('fb-file-meta');
+
+      if (!file) {
+        if (previewWrap) previewWrap.classList.add('hidden');
+        return;
+      }
+
+      if (!file.type.startsWith('image/')) {
+        input.value = '';
+        if (previewWrap) previewWrap.classList.add('hidden');
+        return showToast('Please select an image file (PNG, JPG, WebP, GIF)', 'red');
+      }
+
+      if (file.size > MAX_SCREENSHOT_BYTES) {
+        input.value = '';
+        if (previewWrap) previewWrap.classList.add('hidden');
+        return showToast('Screenshot must be 5 MB or smaller', 'red');
+      }
+
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        if (previewImg) previewImg.src = ev.target.result;
+        if (fileMeta) {
+          const kb = Math.round(file.size / 1024);
+          const sizeStr = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`;
+          fileMeta.textContent = `${file.name} (${sizeStr})`;
+        }
+        if (previewWrap) previewWrap.classList.remove('hidden');
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function clearFeedbackFile() {
+      const input = document.getElementById('fb-file-input');
+      const previewWrap = document.getElementById('fb-preview-wrap');
+      const previewImg = document.getElementById('fb-preview-img');
+      if (input) input.value = '';
+      if (previewImg) previewImg.src = '';
+      if (previewWrap) previewWrap.classList.add('hidden');
+    }
+
+    function handleFeedbackSubmit(e) {
+      const msgEl = document.getElementById('fb-message');
+      const catEl = document.getElementById('fb-category');
+      const subjEl = document.getElementById('fb-subject');
+      const nextEl = document.getElementById('fb-next');
+      const infoEl = document.getElementById('fb-app-info');
+      const btnEl = document.getElementById('fb-submit-btn');
+
+      if (!msgEl || !msgEl.value.trim()) {
+        e.preventDefault();
+        showToast('Please enter your feedback before sending', 'red');
+        return false;
+      }
+
+      if (window.location.protocol === 'file:') {
+        e.preventDefault();
+        showToast('Open IronFlow from your live Netlify URL to send feedback', 'red');
+        return false;
+      }
+
+      const category = catEl ? catEl.value : 'Feedback';
+      if (subjEl) subjEl.value = `[IronFlow] ${category}`;
+      if (nextEl) {
+        const cleanBase = `${window.location.origin}${window.location.pathname}`;
+        nextEl.value = `${cleanBase}?feedback=sent`;
+      }
+      if (infoEl) {
+        infoEl.value = [
+          `Schema: v${state.schemaVersion || CURRENT_SCHEMA_VERSION}`,
+          `Workouts: ${state.history.length}`,
+          `Routines: ${state.routines.length}`,
+          `Unit: ${state.settings.unit}`,
+          `Theme: ${state.settings.theme}`,
+          `Viewport: ${window.innerWidth}x${window.innerHeight}`,
+          `Browser: ${navigator.userAgent}`
+        ].join(' | ');
+      }
+
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = 'Sending Feedback...';
+      }
+
+      // Allow standard multipart/form-data POST so FormSubmit delivers the screenshot attachment
+      return true;
     }
 
     function renderToolsTab(container) {
@@ -2810,6 +2904,106 @@
               <button onclick="loadDemoHistory()" class="py-2.5 rounded-xl bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 font-bold text-xs">Load 4-Week Demo</button>
               <button onclick="confirmResetAll()" class="py-2.5 rounded-xl bg-rose-500/15 text-rose-400 border border-rose-500/30 font-bold text-xs">Reset All Data</button>
             </div>
+          </div>
+
+          <!-- Send Feedback & Screenshot -->
+          <div class="surface-card rounded-2xl p-4">
+            <div class="mb-3">
+              <h3 class="text-base font-extrabold">Send Feedback</h3>
+              <p class="text-xs text-muted mt-0.5">Spotted a bug or have a feature idea? Send a quick note with an optional screenshot.</p>
+            </div>
+
+            <form
+              id="ironflow-feedback-form"
+              action="https://formsubmit.co/${FEEDBACK_EMAIL}"
+              method="POST"
+              enctype="multipart/form-data"
+              onsubmit="return handleFeedbackSubmit(event)"
+              class="space-y-3"
+            >
+              <!-- FormSubmit Configuration -->
+              <input id="fb-subject" type="hidden" name="_subject" value="[IronFlow] Feedback" />
+              <input type="hidden" name="_template" value="table" />
+              <input type="hidden" name="_captcha" value="false" />
+              <input id="fb-next" type="hidden" name="_next" value="" />
+              <input type="text" name="_honey" tabindex="-1" autocomplete="off" style="display:none" />
+              <input id="fb-app-info" type="hidden" name="app_diagnostics" value="" />
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label for="fb-category" class="text-[11px] text-muted font-bold block mb-1">Category</label>
+                  <select
+                    id="fb-category"
+                    name="category"
+                    onchange="feedbackDraft.category=this.value"
+                    class="w-full p-2.5 rounded-xl surface-elevated text-xs font-bold focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    ${['Bug Report', 'Feature Idea', 'Exercise / Guide Issue', 'General Feedback'].map(c => `
+                      <option value="${c}" ${feedbackDraft.category === c ? 'selected' : ''}>${c}</option>
+                    `).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label for="fb-email" class="text-[11px] text-muted font-bold block mb-1">Your Email (optional)</label>
+                  <input
+                    id="fb-email"
+                    type="email"
+                    name="email"
+                    value="${escapeHtml(feedbackDraft.email)}"
+                    oninput="feedbackDraft.email=this.value"
+                    placeholder="If you'd like a reply"
+                    class="w-full p-2.5 rounded-xl surface-elevated text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label for="fb-message" class="text-[11px] text-muted font-bold block mb-1">Message</label>
+                <textarea
+                  id="fb-message"
+                  name="message"
+                  rows="3"
+                  required
+                  oninput="feedbackDraft.message=this.value"
+                  placeholder="Describe the issue, what screen you were on, or the feature you'd like added..."
+                  class="w-full p-3 rounded-xl surface-elevated text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >${escapeHtml(feedbackDraft.message)}</textarea>
+              </div>
+
+              <!-- Screenshot Upload & Live Preview -->
+              <div>
+                <label class="text-[11px] text-muted font-bold block mb-1">Attach Screenshot (optional, max 5 MB)</label>
+                <label class="flex items-center justify-center gap-2 w-full py-2.5 px-3 rounded-xl surface-elevated border border-dashed border-emerald-500/35 hover:border-emerald-500/70 text-xs font-bold text-cyan-400 cursor-pointer transition">
+                  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                  <span>Choose Screenshot Image</span>
+                  <input
+                    id="fb-file-input"
+                    type="file"
+                    name="attachment"
+                    accept="image/png, image/jpeg, image/webp, image/gif"
+                    onchange="handleFeedbackFileChange(event)"
+                    class="hidden"
+                  />
+                </label>
+
+                <div id="fb-preview-wrap" class="hidden mt-2.5 surface-elevated rounded-xl p-2.5 flex items-center gap-3">
+                  <img id="fb-preview-img" src="" alt="Screenshot preview" class="w-14 h-14 object-cover rounded-lg border border-white/10 shrink-0" />
+                  <div class="min-w-0 flex-1">
+                    <div class="text-[11px] font-bold text-emerald-400">Screenshot attached</div>
+                    <div id="fb-file-meta" class="text-[11px] text-muted truncate"></div>
+                  </div>
+                  <button type="button" onclick="clearFeedbackFile()" class="px-2.5 py-1.5 rounded-lg bg-rose-500/15 text-rose-400 text-xs font-bold shrink-0">Remove</button>
+                </div>
+              </div>
+
+              <button
+                id="fb-submit-btn"
+                type="submit"
+                class="w-full py-3 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 font-extrabold text-xs shadow-lg shadow-emerald-500/15 hover:opacity-95 transition"
+              >
+                Send Feedback
+              </button>
+            </form>
           </div>
 
           <!-- PWA Install Guide -->
@@ -3024,6 +3218,15 @@
       applyTheme();
       if (state.activeWorkout) startWorkoutClock();
       renderCurrentTab();
+
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('feedback') === 'sent') {
+        showToast('Thanks! Your feedback was sent.');
+        try {
+          window.history.replaceState({}, '', window.location.pathname);
+        } catch (_) {}
+      }
+
       requestPersistentStorage().then(() => {
         if (currentTab === 'tools') renderCurrentTab();
       });
@@ -3031,5 +3234,3 @@
   </script>
 </body>
 </html>
-
-
