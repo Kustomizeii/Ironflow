@@ -122,26 +122,33 @@ function renderSmartBodyAnalyticsCard(smart) {
   const missingSetup = !smart.heightCm || !smart.weightKg;
   const actLabels = { sedentary: 'Sedentary', light: 'Light (1–3d)', moderate: 'Moderate (3–5d)', active: 'Active (6–7d)', very_active: 'Very Active' };
 
+  const setupBanner = !missingSetup ? '' : (smart.heightCm && !smart.weightKg ? `
+        <div class="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-300 mb-3 flex items-center justify-between gap-2">
+          <span>Profile saved! Log your <b>current weight</b> to unlock BMI, RMR, daily calories &amp; protein targets.</span>
+          <button onclick="openQuickWeightModal()" class="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-extrabold text-[11px] shrink-0">+ Log Weight</button>
+        </div>
+      ` : `
+        <div class="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-300 mb-3 flex items-center justify-between gap-2">
+          <span>Add your <b>height, age &amp; current weight</b> to unlock BMI, RMR, daily calories, protein targets, and FFMI.</span>
+          <button onclick="openBodyProfileModal()" class="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-extrabold text-[11px] shrink-0">Set Up</button>
+        </div>
+      `);
+
   return `
     <div class="surface-card rounded-2xl p-4">
       <div class="flex items-start justify-between gap-2 mb-3">
         <div>
           <h3 class="text-base font-extrabold">Body Profile &amp; Smart Metrics</h3>
           <p class="text-[11px] text-muted">
-            Height: <b class="text-emerald-400">${formatHeightDisplay(smart.heightCm)}</b>
+            ${smart.weightKg ? `Weight: <b class="text-cyan-400">${displayWeight(smart.weightKg)} ${unitLabel()}</b> · ` : ''}Height: <b class="text-emerald-400">${formatHeightDisplay(smart.heightCm)}</b>
             ${smart.age ? ` · Age: <b>${smart.age}</b>` : ''}
             ${smart.heightCm ? ` · ${smart.sex === 'female' ? 'Female' : 'Male'} · ${actLabels[smart.activity] || 'Moderate'}` : ''}
           </p>
         </div>
-        <button onclick="openBodyProfileModal()" class="px-3 py-1.5 rounded-xl bg-cyan-500/15 text-cyan-400 border border-cyan-500/35 font-extrabold text-xs shrink-0">${smart.heightCm ? 'Edit Profile' : '+ Set Height'}</button>
+        <button onclick="openBodyProfileModal()" class="px-3 py-1.5 rounded-xl bg-cyan-500/15 text-cyan-400 border border-cyan-500/35 font-extrabold text-xs shrink-0">${smart.heightCm ? 'Edit Profile' : '+ Set Up'}</button>
       </div>
 
-      ${missingSetup ? `
-        <div class="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-300 mb-3 flex items-center justify-between gap-2">
-          <span>Add your <b>height, age &amp; weight</b> to unlock BMI, RMR, daily calories, protein targets, and FFMI.</span>
-          <button onclick="openBodyProfileModal()" class="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-extrabold text-[11px] shrink-0">Set Up</button>
-        </div>
-      ` : ''}
+      ${setupBanner}
 
       <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-3">
         <!-- BMI -->
@@ -319,6 +326,8 @@ function openBodyProfileModal() {
   const totalIn = bp.heightCm ? Math.round(Number(bp.heightCm) / 2.54) : 0;
   const ftVal = totalIn ? Math.floor(totalIn / 12) : '';
   const inVal = totalIn ? (totalIn % 12) : '';
+  const latestW = getLatestMetricValue('weight');
+  const currentWDisp = latestW ? displayWeight(latestW) : '';
   const goalDisp = bp.goalWeightKg ? displayWeight(bp.goalWeightKg) : '';
 
   openModal(`
@@ -372,9 +381,15 @@ function openBodyProfileModal() {
           </select>
         </div>
 
-        <div>
-          <label for="bp-goal-w" class="text-[10px] font-extrabold uppercase text-muted block mb-1">Goal Weight (${unitLabel()}) — Optional</label>
-          <input id="bp-goal-w" type="number" step="0.1" value="${goalDisp}" placeholder="e.g. ${isImp ? '200' : '90'}" class="w-full p-2.5 rounded-xl surface-elevated text-sm font-bold"/>
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label for="bp-current-w" class="text-[10px] font-extrabold uppercase text-emerald-400 block mb-1">Current Weight (${unitLabel()})</label>
+            <input id="bp-current-w" type="number" step="0.1" value="${currentWDisp}" placeholder="e.g. ${isImp ? '220' : '100'}" class="w-full p-2.5 rounded-xl surface-elevated text-sm font-bold"/>
+          </div>
+          <div>
+            <label for="bp-goal-w" class="text-[10px] font-extrabold uppercase text-muted block mb-1">Goal Weight (${unitLabel()})</label>
+            <input id="bp-goal-w" type="number" step="0.1" value="${goalDisp}" placeholder="Optional" class="w-full p-2.5 rounded-xl surface-elevated text-sm font-bold"/>
+          </div>
         </div>
       </div>
 
@@ -398,7 +413,8 @@ function saveBodyProfile() {
     if (!isNaN(cm) && cm > 0) heightCm = +cm.toFixed(1);
   }
   const ageVal = parseInt(document.getElementById('bp-age')?.value || '', 10);
-  const goalW = document.getElementById('bp-goal-w')?.value || '';
+  const currentW = (document.getElementById('bp-current-w')?.value || '').trim();
+  const goalW = (document.getElementById('bp-goal-w')?.value || '').trim();
 
   state.bodyProfile = {
     heightCm,
@@ -407,6 +423,19 @@ function saveBodyProfile() {
     activityLevel: document.getElementById('bp-activity')?.value || 'moderate',
     goalWeightKg: goalW ? toKg(goalW) : ''
   };
+
+  if (currentW !== '') {
+    const newKg = toKg(currentW);
+    const prevKg = getLatestMetricValue('weight');
+    if (newKg > 0 && (!prevKg || Math.abs(newKg - prevKg) >= 0.05)) {
+      state.bodyMetrics.push({
+        id: 'bm_' + Date.now(),
+        dateISO: new Date().toISOString(),
+        weight: newKg
+      });
+    }
+  }
+
   saveState({ trackChange: true, immediateCloud: true });
   closeModal();
   renderCurrentTab();

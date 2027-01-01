@@ -1,7 +1,10 @@
 /*************************************************************************
- * 15B. FEEDBACK EMAIL & PHOTO ATTACHMENT (GITHUB PAGES / STATIC READY)
+ * 15B. FEEDBACK EMAIL & PHOTO ATTACHMENT (GOOGLE APPS SCRIPT / STATIC READY)
  *************************************************************************/
 const FEEDBACK_EMAIL = 'kustomize93@gmail.com';
+// Paste your deployed Google Apps Script Web App URL (ends with /exec) below:
+const FEEDBACK_ENDPOINT = 'https://script.google.com/macros/s/AKfycbz7pKATq0nLZkgjhby39s6ZICuwwryWWWAc_fg4mBPyhW28tI9vqWpBb33PZkT_DOWb/exec';
+
 const FEEDBACK_CATEGORIES = ['Bug Report', 'Feature Idea', 'Exercise Request', 'General'];
 let feedbackCategory = 'Bug Report';
 let feedbackPhotoFile = null;
@@ -9,11 +12,12 @@ let feedbackPhotoPreviewUrl = '';
 
 function getFeedbackDiagnostics() {
   return [
-    `App: IronFlow v${state.schemaVersion || 4}`,
+    `App: IronFlow v${state.schemaVersion || 6}`,
     `Tab: ${currentTab}`,
     `Unit: ${state.settings.unit} | Theme: ${state.settings.theme}`,
     `Routines: ${state.routines.length} | Workouts: ${state.history.length} | Exercises: ${state.exercises.length}`,
     `Screen: ${window.innerWidth}x${window.innerHeight}`,
+    `Origin: ${window.location.origin || 'local'}`,
     `Platform: ${navigator.userAgent}`
   ].join(' | ');
 }
@@ -37,13 +41,8 @@ function openFeedbackModal() {
         `).join('')}
       </div>
 
-      <form id="feedback-form" method="POST" action="https://formsubmit.co/${encodeURIComponent(FEEDBACK_EMAIL)}" enctype="multipart/form-data" target="_blank" onsubmit="return handleFeedbackSubmit(event)" class="space-y-3">
-        <input type="hidden" id="fb-subject" name="_subject" value="[IronFlow Feedback] Bug Report"/>
-        <input type="hidden" id="fb-category" name="category" value="Bug Report"/>
-        <input type="hidden" name="_template" value="table"/>
-        <input type="hidden" name="_captcha" value="false"/>
-        <input type="text" name="_honey" style="display:none" tabindex="-1" autocomplete="off"/>
-        <input type="hidden" id="fb-app-info" name="app_info" value=""/>
+      <form id="feedback-form" onsubmit="return handleFeedbackSubmit(event)" class="space-y-3">
+        <input type="text" id="fb-honey" name="_honey" style="display:none" tabindex="-1" autocomplete="off"/>
 
         <div>
           <label for="fb-message" class="text-[11px] font-bold uppercase text-muted block mb-1">Your Message *</label>
@@ -77,9 +76,7 @@ function openFeedbackModal() {
           <span>Include app &amp; device info (helps troubleshoot bugs)</span>
         </label>
 
-        <div id="fb-status-banner" class="hidden p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs font-semibold leading-relaxed">
-          ✓ Feedback submitted in a new tab! Thank you for helping improve IronFlow.
-        </div>
+        <div id="fb-status-banner" class="hidden p-3 rounded-xl text-xs font-semibold leading-relaxed"></div>
 
         <div class="flex gap-2 pt-1">
           <button type="button" onclick="shareFeedbackFallback()" class="px-3.5 py-3 rounded-xl surface-elevated font-bold text-xs text-cyan-400 shrink-0">Share / Mail App</button>
@@ -92,14 +89,22 @@ function openFeedbackModal() {
 
 function selectFeedbackCategory(cat) {
   feedbackCategory = cat;
-  const subj = document.getElementById('fb-subject');
-  const catEl = document.getElementById('fb-category');
-  if (subj) subj.value = `[IronFlow Feedback] ${cat}`;
-  if (catEl) catEl.value = cat;
   document.querySelectorAll('#fb-cat-pills button').forEach(btn => {
     const active = btn.dataset.cat === cat;
     btn.className = `px-3 py-1.5 rounded-xl text-xs font-extrabold transition ${active ? 'bg-emerald-500 text-slate-950' : 'surface-elevated text-muted hover:text-emerald-400'}`;
   });
+}
+
+function setFeedbackStatus(type, html) {
+  const el = document.getElementById('fb-status-banner');
+  if (!el) return;
+  const styles = type === 'error'
+    ? 'bg-rose-500/15 border border-rose-500/35 text-rose-300'
+    : type === 'info'
+    ? 'bg-cyan-500/15 border border-cyan-500/35 text-cyan-200'
+    : 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-300';
+  el.className = `p-3 rounded-xl text-xs font-semibold leading-relaxed ${styles}`;
+  el.innerHTML = html;
 }
 
 function clearFeedbackPhoto(silent = false) {
@@ -152,6 +157,19 @@ function compressFeedbackImage(file, maxDim = 1600, quality = 0.8) {
   });
 }
 
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const idx = res.indexOf(',');
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('Could not read attached photo'));
+    reader.readAsDataURL(file);
+  });
+}
+
 async function handleFeedbackPhotoChange(event) {
   const input = event.target;
   const rawFile = input.files && input.files[0];
@@ -164,22 +182,13 @@ async function handleFeedbackPhotoChange(event) {
 
   let finalFile = rawFile;
   let resizedNote = '';
-  if (rawFile.size > 2 * 1024 * 1024) {
+  if (rawFile.size > 1.5 * 1024 * 1024) {
     finalFile = await compressFeedbackImage(rawFile);
-    if (finalFile !== rawFile && typeof DataTransfer !== 'undefined') {
-      try {
-        const dt = new DataTransfer();
-        dt.items.add(finalFile);
-        input.files = dt.files;
-        resizedNote = ' · optimized';
-      } catch (e) {
-        finalFile = rawFile;
-      }
-    }
+    if (finalFile !== rawFile) resizedNote = ' · optimized';
   }
 
-  if (finalFile.size > 4.8 * 1024 * 1024) {
-    showToast('Photo is still over 4.8 MB — try a smaller screenshot', 'red');
+  if (finalFile.size > 4.5 * 1024 * 1024) {
+    showToast('Photo is still over 4.5 MB — try a smaller screenshot', 'red');
     clearFeedbackPhoto();
     return;
   }
@@ -203,24 +212,89 @@ async function handleFeedbackPhotoChange(event) {
   if (drop) drop.classList.add('hidden');
 }
 
-function handleFeedbackSubmit(event) {
+async function handleFeedbackSubmit(event) {
+  event.preventDefault();
+
   const msgEl = document.getElementById('fb-message');
+  const emailEl = document.getElementById('fb-reply-email');
+  const honeyEl = document.getElementById('fb-honey');
+  const submitBtn = document.getElementById('fb-submit-btn');
   const msg = (msgEl?.value || '').trim();
+  const replyEmail = (emailEl?.value || '').trim();
+
+  if (honeyEl && honeyEl.value) return false;
+
   if (!msg) {
-    event.preventDefault();
     showToast('Please enter your feedback message first', 'red');
     if (msgEl) msgEl.focus();
     return false;
   }
 
-  const infoField = document.getElementById('fb-app-info');
-  const includeInfo = !!document.getElementById('fb-include-info')?.checked;
-  if (infoField) infoField.value = includeInfo ? getFeedbackDiagnostics() : 'Not included';
+  if (!FEEDBACK_ENDPOINT) {
+    setFeedbackStatus('info', 'Direct email endpoint is not configured yet. Paste your Google Apps Script URL into <b>FEEDBACK_ENDPOINT</b> in <code>js/feedback.js</code>, or tap <b>Share / Mail App</b> below.');
+    showToast('Add your Google Apps Script URL first', 'cyan');
+    return false;
+  }
 
-  const status = document.getElementById('fb-status-banner');
-  if (status) status.classList.remove('hidden');
-  showToast('Sending feedback — thank you!');
-  return true;
+  const includeInfo = !!document.getElementById('fb-include-info')?.checked;
+
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = feedbackPhotoFile ? 'Uploading photo…' : 'Sending…';
+  }
+  setFeedbackStatus('info', feedbackPhotoFile ? 'Encoding &amp; uploading screenshot…' : 'Sending your feedback…');
+
+  try {
+    const payload = {
+      category: feedbackCategory,
+      message: msg,
+      email: replyEmail,
+      appInfo: includeInfo ? getFeedbackDiagnostics() : 'Not included',
+      attachment: null
+    };
+
+    if (feedbackPhotoFile) {
+      const base64 = await readFileAsBase64(feedbackPhotoFile);
+      payload.attachment = {
+        name: feedbackPhotoFile.name || 'screenshot.jpg',
+        mimeType: feedbackPhotoFile.type || 'image/jpeg',
+        base64
+      };
+    }
+
+    // Use text/plain so the browser skips CORS preflight (Google Apps Script does not handle OPTIONS)
+    const res = await fetch(FEEDBACK_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      redirect: 'follow',
+      body: JSON.stringify(payload)
+    });
+
+    const text = await res.text();
+    let data = {};
+    try { data = JSON.parse(text); } catch (e) {}
+
+    if (res.ok && data.ok === true) {
+      setFeedbackStatus('success', '✓ Feedback emailed! Thank you for helping improve IronFlow.');
+      showToast('Feedback sent — thank you!');
+      if (msgEl) msgEl.value = '';
+      clearFeedbackPhoto();
+      if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Send Another'; }
+      return false;
+    }
+
+    setFeedbackStatus('error', `${escHtml(data.error || 'Could not send feedback right now.')} You can also tap <b>Share / Mail App</b> below.`);
+    showToast('Could not send — try Share / Mail App', 'red');
+  } catch (err) {
+    setFeedbackStatus('error', 'Network error while sending. Tap <b>Share / Mail App</b> to send directly from your device.');
+    showToast('Network error — use Share / Mail App', 'red');
+  } finally {
+    if (submitBtn && submitBtn.disabled) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Send Feedback';
+    }
+  }
+  return false;
 }
 
 async function shareFeedbackFallback() {
