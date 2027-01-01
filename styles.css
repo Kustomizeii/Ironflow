@@ -1,0 +1,80 @@
+:root {
+  --bg-main: #0B0F17;
+  --bg-card: #131B2B;
+  --bg-elevated: #1B253A;
+  --bg-chrome: rgba(11, 15, 23, 0.94);
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --text-primary: #F8FAFC;
+  --text-secondary: #94A3B8;
+  --muscle-base: #1E293B;
+  --muscle-stroke: #334155;
+}
+
+html.light {
+  --bg-main: #F1F5F9;
+  --bg-card: #FFFFFF;
+  --bg-elevated: #E2E8F0;
+  --bg-chrome: rgba(255, 255, 255, 0.94);
+  --border-subtle: rgba(15, 23, 42, 0.1);
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --muscle-base: #CBD5E1;
+  --muscle-stroke: #94A3B8;
+}
+
+body {
+  background-color: var(--bg-main);
+  color: var(--text-primary);
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: none;
+}
+
+.surface-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.surface-elevated {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.surface-chrome {
+  background-color: var(--bg-chrome);
+  border-color: var(--border-subtle);
+}
+
+.text-muted { color: var(--text-secondary); }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+input[type="number"] { -moz-appearance: textfield; }
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-fade-in { animation: fadeIn 0.2s ease-out forwards; }
+
+@keyframes pulseGlow {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.35); }
+  50% { box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }
+}
+.pulse-emerald { animation: pulseGlow 2s infinite; }
+
+/* Guaranteed bottom clearance for fixed 5-tab navigation bar */
+#main-content { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 92px); }
+#bottom-nav {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 9999;
+  height: calc(68px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.muscle-hit { cursor: pointer; transition: opacity 0.15s, filter 0.15s; }
+.muscle-hit:hover { filter: brightness(1.2); }
