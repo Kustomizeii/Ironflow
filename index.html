@@ -1067,7 +1067,33 @@
         </div>
       `);
     }
+function escHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
+    function escJs(str) {
+      return String(str ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/[\r\n]+/g, ' ');
+    }
+
+    function toLocalDateStr(dateInput = new Date()) {
+      const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    function getStartOfCurrentWeek() {
+      const now = new Date();
+      const dayOffset = (now.getDay() + 6) % 7; // Mon = 0, Sun = 6
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOffset, 0, 0, 0, 0);
+    }
     function displayWeight(kgVal) {
       if (kgVal === '' || kgVal === null || kgVal === undefined || isNaN(kgVal)) return '';
       const num = parseFloat(kgVal);
