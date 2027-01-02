@@ -71,7 +71,7 @@ const STORAGE_KEY = 'ironflow_state_v3';
 
 function getDefaultState() {
   return {
-    schemaVersion: 6,
+    schemaVersion: 7,
     exercises: JSON.parse(JSON.stringify(DEFAULT_EXERCISES)),
     folders: JSON.parse(JSON.stringify(DEFAULT_FOLDERS)),
     routines: JSON.parse(JSON.stringify(DEFAULT_ROUTINES)),
@@ -83,6 +83,7 @@ function getDefaultState() {
     history: [],
     activeWorkout: null,
     pinnedNotes: {},
+    favoriteExercises: [],
     bodyProfile: { heightCm: '', age: '', sex: 'male', activityLevel: 'moderate', goalWeightKg: '' },
     bodyMetrics: [],
     settings: { unit: 'kg', defaultRest: 90, step: 2.5, sound: true, showRpe: false, keepAwake: true, theme: 'dark' },
@@ -103,9 +104,16 @@ let state = loadState();
 let currentTab = 'train';
 let trainDayFilter = 'All'; // 'All' | 'Mon'..'Sun'
 let templateCategoryFilter = 'All';
-let guidesFilterMuscle = 'All';
+let guidesSubTab = 'exercises'; // 'programs' | 'exercises' | 'coaches'
+let guidesBrowseMode = 'muscles'; // 'muscles' | 'library'
+let guidesLayoutMode = 'grid'; // 'grid' | 'list'
+let guidesFilterMuscle = 'All'; // 'All' | 'Favorites' | muscle
 let guidesFilterEquipOnly = false;
 let guidesSearch = '';
+let activeExerciseDetailId = null;
+let activeExerciseDetailTab = 'about'; // 'about' | 'history' | 'progress' | 'records' | 'learn'
+let detailChartMetric = '1rm';
+let detailChartInstance = null;
 let historyMonthOffset = 0;
 let historySelectedDate = null;
 let progressChartExerciseId = 'chest_press_machine';
@@ -133,13 +141,14 @@ function normalizeState(p) {
   return {
     ...def,
     ...p,
-    schemaVersion: 6,
+    schemaVersion: 7,
     routines: Array.isArray(p.routines) ? p.routines : def.routines,
     customTemplates: Array.isArray(p.customTemplates) ? p.customTemplates : [],
     history: Array.isArray(p.history) ? p.history : [],
     bodyProfile: { ...def.bodyProfile, ...(p.bodyProfile || {}) },
     bodyMetrics: Array.isArray(p.bodyMetrics) ? p.bodyMetrics : [],
     pinnedNotes: (p.pinnedNotes && typeof p.pinnedNotes === 'object') ? p.pinnedNotes : {},
+    favoriteExercises: Array.isArray(p.favoriteExercises) ? p.favoriteExercises : [],
     sorenessOverrides: (p.sorenessOverrides && typeof p.sorenessOverrides === 'object') ? p.sorenessOverrides : {},
     exercises: [...JSON.parse(JSON.stringify(DEFAULT_EXERCISES)), ...customExercises],
     periodization: { ...def.periodization, ...(p.periodization || {}) },
@@ -736,6 +745,7 @@ function closeModal() {
   clearInterval(uniInterval);
   uniState.running = false;
   if (typeof clearFeedbackPhoto === 'function') clearFeedbackPhoto(true);
+  if (detailChartInstance) { try { detailChartInstance.destroy(); } catch (e) {} detailChartInstance = null; }
 }
 document.getElementById('modal-root').addEventListener('click', (e) => { if (e.target.id === 'modal-root') closeModal(); });
 

@@ -210,6 +210,7 @@ function smartMergeStates(localRaw, cloudRaw) {
     },
     bodyMetrics: mergedMetrics,
     pinnedNotes: { ...(older.pinnedNotes || {}), ...(newer.pinnedNotes || {}) },
+    favoriteExercises: Array.from(new Set([...(older.favoriteExercises || []), ...(newer.favoriteExercises || [])])),
     sorenessOverrides: { ...(older.sorenessOverrides || {}), ...(newer.sorenessOverrides || {}) },
     meta: {
       ...older.meta,
